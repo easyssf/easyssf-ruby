@@ -1,0 +1,269 @@
+# frozen_string_literal: true
+
+# Session termination: ending the local sessions of the subject of an event, for applications
+# whose sessions are not access tokens (an OIDC client with a session cookie, say), and matching
+# the subject of an event with the claims of a logged-in user. The SessionTerminator protocol,
+# the SessionTerminationHandler and EasySsf.subject_matches?; the port of +receiver/session.go+
+# of the Go port and of +org.easyssf.receiver.session+.
+module EasySsf
+  # The event types that terminate all sessions of their subject's user by default.
+  DEFAULT_SESSION_TERMINATION_USER_EVENT_TYPES = ["CaepCredentialChange"].freeze
+
+  # Terminates the local sessions of a subject. Implement it over the session store of the
+  # application; EasySsf.subject_matches? tells which sessions belong to the subject. Anything
+  # that responds to +call+ is a terminator too: see EasySsf.as_session_terminator.
+  #
+  # The module documents the duck type; an implementation has to be safe for concurrent use.
+  module SessionTerminator
+    # Terminates the sessions that belong to the given Subject: the session with the subject's
+    # session identifier if it has one, otherwise all sessions of its user. Returns the number of
+    # terminated sessions.
+    def terminate_sessions(subject)
+      raise NotImplementedError, "#{self.class.name} does not implement terminate_sessions(subject)"
+    end
+  end
+
+  # A SessionTerminator written as a callable: a Proc, a Method or any object that responds to
+  # +call+, taking the Subject and returning the number of terminated sessions; the
+  # +SessionTerminatorFunc+ of the Go port. It runs on the thread that handles the SET.
+  class SessionTerminatorFunc
+    include SessionTerminator
+
+    # +func+ is the callable.
+    def initialize(func)
+      raise ArgumentError, "a session terminator function responds to call, #{func.class.name} does not" unless
+        func.respond_to?(:call)
+
+      @func = func
+      freeze
+    end
+
+    # Calls the callable with the subject and returns its result as an Integer.
+    def terminate_sessions(subject)
+      Integer(@func.call(subject))
+    end
+
+    def inspect
+      "#<#{self.class.name} #{Internal.callable_name(@func)}>"
+    end
+  end
+
+  # A Handler that terminates local sessions in reaction to security events.
+  #
+  # Session events (by default CAEP session-revoked) terminate the session named by the event, or
+  # all sessions of its user if it names no session. User events (by default CAEP
+  # credential-change) always terminate all sessions of the user.
+  class SessionTerminationHandler
+    include Handler
+
+    # The event type URIs that terminate the session they name.
+    attr_reader :session_event_types
+    # The event type URIs that terminate all sessions of the user they name.
+    attr_reader :user_event_types
+
+    # +terminator+ is the SessionTerminator of the application, or a callable (see
+    # EasySsf.as_session_terminator). +session_event_types+ are the event types (alias or URI)
+    # that terminate the session they name: DEFAULT_SESSION_EVENT_TYPES if +nil+, none if empty.
+    # +user_event_types+ are the event types (alias or URI) that terminate all sessions of the
+    # user: DEFAULT_SESSION_TERMINATION_USER_EVENT_TYPES if +nil+, none if empty. +logger+ is
+    # EasySsf.logger by default.
+    def initialize(terminator, session_event_types: nil, user_event_types: nil, logger: nil)
+      @terminator = EasySsf.as_session_terminator(terminator)
+      @session_event_types =
+        EasySsf.resolve_event_types(session_event_types.nil? ? DEFAULT_SESSION_EVENT_TYPES : session_event_types)
+      @user_event_types = EasySsf.resolve_event_types(
+        user_event_types.nil? ? DEFAULT_SESSION_TERMINATION_USER_EVENT_TYPES : user_event_types
+      )
+      @logger = logger
+    end
+
+    # Terminates the sessions of the subjects of the session and user events of the SET.
+    def handle(context)
+      @session_event_types.each do |event_type|
+        terminate(context, event_type, context.subject_for(event_type)) if context.has_event?(event_type)
+      end
+      @user_event_types.each do |event_type|
+        next unless context.has_event?(event_type)
+
+        terminate(context, event_type, context.subject_for(event_type).without_session)
+      end
+      nil
+    end
+
+    def inspect
+      "#<#{self.class.name} #{@terminator.inspect}>"
+    end
+
+    private
+
+    def log
+      @logger || EasySsf.logger
+    end
+
+    def terminate(context, event_type, subject)
+      event = EventTypes.alias_of(event_type)
+      if subject.empty?
+        log.warn do
+          "event has no subject that identifies a session or user, no sessions were terminated " \
+            "event=#{event} jti=#{context.event_token.jti}"
+        end
+        return
+      end
+      terminated = @terminator.terminate_sessions(subject)
+      log.info do
+        "terminated session(s) event=#{event} terminated=#{terminated} subject=#{EasySsf.describe_subject(subject)}"
+      end
+    end
+  end
+
+  class << self
+    # The given terminator as a SessionTerminator: an object with a +terminate_sessions+ method
+    # as it is, anything else that responds to +call+ (a Proc, a Method, an object) wrapped in a
+    # SessionTerminatorFunc.
+    #
+    # Raises ArgumentError for anything else.
+    def as_session_terminator(terminator)
+      return terminator if terminator.respond_to?(:terminate_sessions)
+      return SessionTerminatorFunc.new(terminator) if terminator.respond_to?(:call)
+
+      raise ArgumentError,
+            "a session terminator is an object with a terminate_sessions method or something that " \
+            "responds to call, not #{terminator.class.name}"
+    end
+
+    # The subject for the log: <tt>session <id></tt>, <tt>user <value></tt> or
+    # <tt>session or subject <id></tt> for an opaque identifier.
+    def describe_subject(subject)
+      session_id = subject.session_id
+      return "session #{session_id}" unless session_id.nil?
+
+      user = subject.user_identifier
+      return "user #{user.value || user.format}" unless user.nil?
+
+      "session or subject #{subject.opaque_id}"
+    end
+
+    # -- matching the subject of an event with the claims of a logged-in user ------------------------
+
+    # Whether the subject of a security event refers to a user or session that is described by
+    # +claims+ (a Hash with String keys), typically the claims of the ID token the user logged in
+    # with: +sid+ for a session, +iss+ and +sub+, +email+ or +phone_number+ for a user. +name+ is
+    # the name of the user, compared with the subject of the event if the claims have no +sub+;
+    # +nil+ for none.
+    #
+    # An +iss_sub+ identifier names the user at an issuer, so both have to match: claims without
+    # an +iss+ never match such a subject. A session is matched by its +sid+ and, if the event
+    # names the issuer of the session or of its user, by that issuer as well.
+    #
+    # A +scim+ identifier (RFC 9967) names a resource of a SCIM service provider, whose
+    # identifiers an OpenID Provider may or may not share; it is matched with the
+    # DEFAULT_SCIM_ATTRIBUTE_CLAIMS, see subject_matches_with?.
+    def subject_matches?(subject, claims, name: nil)
+      subject_matches_with?(subject, claims, name, DEFAULT_SCIM_ATTRIBUTE_CLAIMS)
+    end
+
+    # subject_matches? with the attributes of a +scim+ subject (RFC 9967) and the claim each is
+    # compared with, as pairs (an Array of pairs or a Hash), for example +externalId+ with +sub+;
+    # the subject matches if any pair does. A SCIM attribute that is multi-valued, such as
+    # +emails+, matches if any of its values (the +value+ of each entry) does. Values compared
+    # with the +email+ claim match ignoring case, all others exactly.
+    def subject_matches_with?(subject, claims, name, scim_attribute_claims)
+      session_id = Internal.claim_string(claims, "sid")
+      user_subject = Internal.claim_string(claims, "sub") || (Claims.blank?(name) ? nil : name)
+      session = subject.session
+      unless session.nil?
+        return false if session.value.nil? || session.value != session_id
+
+        # the session belongs to the issuer the event names, in the session identifier or the
+        # user it belongs to; session identifiers are not unique across issuers
+        issuer = session.issuer || subject.user&.issuer
+        return issuer.nil? || issuer == Internal.claim_string(claims, "iss")
+      end
+      user_identifier = subject.user_identifier
+      unless user_identifier.nil?
+        return Internal.matches_user?(user_identifier, claims, user_subject, scim_attribute_claims)
+      end
+
+      opaque_id = subject.opaque_id
+      # an opaque identifier does not tell whether it names a session or a user
+      !opaque_id.nil? && [session_id, user_subject].include?(opaque_id)
+    end
+  end
+
+  # Private helpers of the receiver, not API.
+  module Internal
+    class << self
+      # Whether the identifier of a user matches the claims.
+      def matches_user?(user, claims, user_subject, scim_attribute_claims)
+        value = user.value
+        case user.format
+        when Format::ISS_SUB
+          !value.nil? && value == user_subject && !user.issuer.nil? && user.issuer == claim_string(claims, "iss")
+        when Format::EMAIL
+          !value.nil? && same_email?(value, claim_string(claims, "email"))
+        when Format::OPAQUE
+          !value.nil? && value == user_subject
+        when Format::ALIASES
+          user.aliases.any? { |identifier| matches_user?(identifier, claims, user_subject, scim_attribute_claims) }
+        when Format::SCIM
+          resource = Scim::ScimSubject.from_identifier(user)
+          !resource.nil? && matches_scim_resource?(resource, claims, user_subject, scim_attribute_claims)
+        else
+          # phone_number, account, did, uri and unknown formats: a claim of the same name
+          !value.nil? && value == claim_string(claims, user.format)
+        end
+      end
+
+      # Whether any of the attribute-claim pairs matches the SCIM resource.
+      def matches_scim_resource?(resource, claims, user_subject, scim_attribute_claims)
+        scim_attribute_claims.any? do |attribute, claim_name|
+          claim_value = claim_name == "sub" ? user_subject : claim_string(claims, claim_name)
+          next false if claim_value.nil?
+
+          scim_attribute_values(resource, attribute.to_s).any? do |value|
+            (claim_name == "email" && same_email?(value, claim_value)) || value == claim_value
+          end
+        end
+      end
+
+      # The values of an attribute of a SCIM resource: the string of a single-valued attribute,
+      # the id resolved from the uri if the resource has no id attribute, or the strings and the
+      # +value+ members of a multi-valued attribute such as +emails+.
+      def scim_attribute_values(resource, attribute)
+        return [resource.id].compact if attribute == "id"
+
+        value = resource.claims[attribute]
+        case value
+        when String
+          Claims.blank?(value) ? [] : [value]
+        when Array
+          value.filter_map do |element|
+            case element
+            when String then Claims.blank?(element) ? nil : element
+            when Hash then Claims.string_member(element, "value")
+            end
+          end
+        else
+          []
+        end
+      end
+
+      # A claim as text: a string as it is, +nil+ and <tt>""</tt> as +nil+, anything else rendered
+      # as JSON would, so that a numeric +sub+ still compares.
+      def claim_string(claims, name)
+        value = claims.is_a?(Hash) ? claims[name] : nil
+        case value
+        when nil then nil
+        when String then value.empty? ? nil : value
+        when Float then value.finite? && value == value.floor ? value.to_i.to_s : value.to_s
+        else value.to_s
+        end
+      end
+
+      # Whether two email addresses are the same, ignoring case; +nil+ is the same as nothing.
+      def same_email?(value, other)
+        !value.nil? && !other.nil? && value.downcase(:fold) == other.downcase(:fold)
+      end
+    end
+  end
+end

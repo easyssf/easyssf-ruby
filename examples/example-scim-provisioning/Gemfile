@@ -1,0 +1,19 @@
+# frozen_string_literal: true
+
+source "https://rubygems.org"
+
+# The gems of this repository, from their directories; an application outside it names versions.
+gem "easyssf-core", path: "../../easyssf-core"
+gem "easyssf-receiver", path: "../../easyssf-receiver"
+# at runtime, not only in the tests: its TestTransmitter is the transmitter of the demo SCIM
+# service provider
+gem "easyssf-test", path: "../../easyssf-test"
+
+gem "puma", "~> 7.0"
+gem "sinatra", "~> 4.1"
+
+group :development, :test do
+  gem "minitest", ">= 5.25"
+  gem "rack-test", "~> 2.2"
+  gem "rake", "~> 13.2"
+end

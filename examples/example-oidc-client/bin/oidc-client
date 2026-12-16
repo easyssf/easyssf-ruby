@@ -1,0 +1,48 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+# The example OIDC client on Puma:
+#
+#   KEYCLOAK_ISSUER=http://localhost:8080/realms/ssf-demo \
+#   KEYCLOAK_CLIENT_SECRET=example-oidc-client-secret \
+#   SSF_PUSH_URL=http://host.docker.internal:8082/ssf/push bundle exec bin/oidc-client
+
+require "bundler/setup"
+require "optparse"
+require "puma"
+require "puma/configuration"
+require "puma/launcher"
+require_relative "../lib/oidc_client"
+
+listen = ":8082"
+parser = OptionParser.new do |options|
+  options.banner = "Usage: bin/oidc-client [--listen [HOST]:PORT]"
+  options.on("--listen ADDRESS", "address to listen on (default #{listen})") { |address| listen = address }
+end
+# -listen, as the flag of the Go example is written, is --listen
+parser.parse!(ARGV.map { |argument| argument.sub(/\A-(?=listen\b)/, "--") })
+host, _, port = listen.rpartition(":")
+abort "#{listen.inspect} is not an address to listen on, [HOST]:PORT\n#{parser}" unless port.match?(/\A\d+\z/)
+# every interface by default, as Keycloak in Docker reaches the push endpoint from outside
+host = "0.0.0.0" if host.empty?
+
+# the walk-through of the README follows the log of the receiver
+EasySsf.logger = Logger.new($stderr, level: Logger::DEBUG)
+config = OidcClient::Config.from_env
+application = OidcClient.build(config)
+
+# Puma in single mode, one process with a pool of threads: the sessions live in the memory of
+# the process, and the receiver registers its stream on a thread that would not survive the fork
+# of cluster mode (there the receiver starts in every worker, see EasySsf::Rack.start, and the
+# sessions belong into a shared store).
+puma = Puma::Configuration.new do |server|
+  server.app application.rack_app
+  server.bind "tcp://#{host}:#{port}"
+  server.workers 0
+  server.threads 1, 8
+end
+
+EasySsf.logger.info { "The example OIDC client listens addr=#{host}:#{port} base_url=#{config.base_url}" }
+# starts the receiver (the stream is registered in the background, Keycloak may come up later)
+# and closes it when Puma has stopped: on SIGINT or SIGTERM
+application.receiver.run { Puma::Launcher.new(puma).run }

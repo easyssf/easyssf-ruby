@@ -1,0 +1,50 @@
+plugins:
+  - rubocop-minitest
+  - rubocop-rake
+
+AllCops:
+  TargetRubyVersion: 3.3
+  NewCops: enable
+  SuggestExtensions: false
+  Exclude:
+    - "scratch/**/*"
+    - "vendor/**/*"
+    - "pkg/**/*"
+
+Layout/LineLength:
+  Max: 120
+
+Style/StringLiterals:
+  EnforcedStyle: double_quotes
+
+Style/StringLiteralsInInterpolation:
+  EnforcedStyle: double_quotes
+
+# The port keeps the shape of the Python and Go modules, which are long and branchy where the
+# protocol is; the size metrics would only force splits the other ports do not have.
+Metrics:
+  Enabled: false
+
+# easyssf-core, easyssf-receiver and easyssf-test are the names of the other ports' packages
+Naming/FileName:
+  Exclude:
+    - "**/*.gemspec"
+
+Naming/MethodParameterName:
+  Enabled: false
+
+# predicates of the protocol vocabulary read better with their prefix (has_user?)
+Naming/PredicatePrefix:
+  Enabled: false
+
+Style/Documentation:
+  # the EasySsf module is reopened by every file and documented in core.rb and receiver.rb
+  AllowedConstants: ["EasySsf", "ClassMethods"]
+  Exclude:
+    - "**/test/**/*"
+
+Minitest/MultipleAssertions:
+  Enabled: false
+
+Gemspec/DevelopmentDependencies:
+  EnforcedStyle: Gemfile

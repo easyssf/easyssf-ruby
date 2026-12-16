@@ -1,0 +1,17 @@
+# frozen_string_literal: true
+
+source "https://rubygems.org"
+
+# The gems of this repository, from their directories; an application outside it names versions.
+gem "easyssf-core", path: "../../easyssf-core"
+gem "easyssf-receiver", path: "../../easyssf-receiver"
+
+gem "puma", "~> 7.0"
+gem "sinatra", "~> 4.1"
+
+group :development, :test do
+  gem "easyssf-test", path: "../../easyssf-test"
+  gem "minitest", ">= 5.25"
+  gem "rack-test", "~> 2.2"
+  gem "rake", "~> 13.2"
+end

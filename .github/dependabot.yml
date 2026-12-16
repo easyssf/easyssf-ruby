@@ -1,0 +1,38 @@
+# Dependabot keeps the GitHub Actions, the Ruby dependencies of the workspace and of the examples
+# (Gemfile.lock) and the Keycloak image of the examples current. Minor and patch updates arrive grouped, one pull request per ecosystem and week; major
+# updates come on their own, as they may need a look.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    groups:
+      actions:
+        patterns: ["*"]
+
+  - package-ecosystem: bundler
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 5
+    groups:
+      ruby-minor-and-patch:
+        update-types: ["minor", "patch"]
+
+  - package-ecosystem: bundler
+    directories: ["/examples/*"]
+    schedule:
+      interval: weekly
+      day: monday
+    groups:
+      examples-minor-and-patch:
+        update-types: ["minor", "patch"]
+
+  - package-ecosystem: docker-compose
+    directory: /examples/keycloak
+    schedule:
+      interval: weekly
+      day: monday

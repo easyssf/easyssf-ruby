@@ -1,0 +1,13 @@
+# frozen_string_literal: true
+
+require "bundler/setup"
+require "rake/testtask"
+
+# rake test runs the tests against the in-process test transmitter: no Keycloak, no network.
+Rake::TestTask.new(:test) do |t|
+  t.libs = %w[lib test]
+  t.test_files = FileList["test/**/test_*.rb"]
+  t.warning = true
+end
+
+task default: :test

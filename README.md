@@ -1,0 +1,1150 @@
+# easyssf-ruby
+
+Building blocks for the
+[OpenID Shared Signals Framework (SSF)](https://openid.net/specs/openid-sharedsignals-framework-1_0.html)
+in Ruby, for applications that receive security events: a **receiver** library on plain threads
+that mounts on any Rack framework (Rails, Sinatra, Hanami, Roda, a bare `config.ru`), and an
+in-process **test transmitter**. A port of [easyssf for Java](https://github.com/easyssf/easyssf),
+following the layout of [easyssf-go](https://github.com/easyssf/easyssf-go),
+[easyssf-dotnet](https://github.com/easyssf/easyssf-dotnet),
+[easyssf-rust](https://github.com/easyssf/easyssf-rust) and
+[easyssf-python](https://github.com/easyssf/easyssf-python); the six share their configuration
+keys and the names of their tests.
+
+**Turn a Ruby application into an SSF receiver without implementing SET validation, metadata
+discovery, PUSH and POLL delivery, stream management and replay protection yourself.** Reacting to
+a security event is a block. This `config.ru` is a complete receiver, `bundle exec rackup`:
+
+```ruby
+# config.ru
+require "easyssf/receiver/rack"
+
+session_revoked = lambda do |event|
+  subject = event.subject
+  # end what you hold for subject.session_id or subject.sub
+end
+
+config = EasySsf::ReceiverConfig.from_hash(
+  {
+    "transmitter-issuer" => "https://idp.example/realms/demo",
+    "expected-audience" => "https://my-app.example",
+    "push" => { "expected-auth-header" => "Bearer s3cr3t" } # what the transmitter was told to send
+  }
+)
+receiver = EasySsf::Receiver.new(config, handlers: [EasySsf.for_event("CaepSessionRevoked", session_revoked)])
+
+map(receiver.push_endpoint_path) { run EasySsf::Rack.push_app_for(receiver) } # POST /ssf/push
+run ->(_env) { [404, { "content-type" => "text/plain" }, ["not found\n"]] } # your application
+```
+
+A receiver that registers its stream or polls is started as well: `receiver.start` when the
+application starts, `receiver.close` when it stops, or `EasySsf::Rack.start(receiver)` for both.
+See [Rack](#rack), [Rails](#rails) and [Sinatra](#sinatra).
+
+Version 0.9.0.dev: the version follows the other easyssf libraries, and below 1.0 a release may
+break the API when the [CHANGELOG](CHANGELOG.md) says so. Ruby 3.3 or later, Apache-2.0. What the
+port lacks compared to the Java and Python libraries is listed under
+[Compatibility with the other ports](#compatibility-with-the-other-ports).
+
+## Gems
+
+One Bundler workspace, one `EasySsf` module:
+
+| Gem | Require | Holds |
+|---|---|---|
+| `easyssf-core` | `easyssf/core` | The vocabulary: SETs (`EasySsf::EventToken`, the `EasySsf.new_set` builder), subjects (`EasySsf::Subject`, the constructors in `EasySsf::Subjects`), delivery methods, stream configuration, transmitter metadata; `EasySsf::EventTypes` the event type URIs with aliases; `EasySsf::Caep`, `Risc`, `Scim` the typed events. No dependencies. `require "easyssf/core/signing"` adds `EasySsf::Signing`, which signs SETs and needs the jwt gem |
+| `easyssf-receiver` | `easyssf/receiver` | The receiver: verification, de-duplication with a lease, push and poll, stream management, typed handlers, token revocation, session termination, metrics; `EasySsf::ReceiverConfig` and `EasySsf::Receiver`, which assembles a receiver from it. `require "easyssf/receiver/rack"` adds `EasySsf::Rack`: the push endpoint and the health as Rack applications, `RevocationMiddleware`, `revocation_guard`, `start`. Depends on jwt and faraday |
+| `easyssf-test` | `easyssf/testing` | `EasySsf::Testing::TestTransmitter`: signs SETs, serves metadata and the JWK Set, issues tokens, emulates stream management and the poll endpoint, in-process through the `Faraday::Connection` it hands out, no socket involved; `eventually`, `during`, `ManualClock` and signing helpers |
+
+Everything public is a constant or a module function of `EasySsf`. Absent values are `nil`, never
+`""`; durations are numbers of seconds; times are `Time` in UTC; raw claims are Hashes with String
+keys, as `JSON.parse` returns them.
+
+## What it does
+
+- **Verifies a SET** (RFC 8417): signature against the transmitter's JWK Set, `typ`, `iss`, `aud`,
+  `jti`, `iat`, `events` and the top-level `sub_id` SSF 1.0 requires. Rejections carry the error
+  codes of RFC 8935 (`invalid_request`, `invalid_key`, `invalid_issuer`, `invalid_audience`).
+  The jwt gem checks the signature only; every claim rule is the library's, because a SET has no
+  `exp` and a JWT library's claim validation is made for access tokens.
+- **Caches the JWK Set** and fetches it again when a SET names a key it does not know, rate
+  limited so that bogus SETs cannot make the receiver flood the transmitter.
+- Accepts only asymmetric signature algorithms (`RS256` by default; `RS*`, `PS*` and `ES*` can be
+  configured) and RSA keys of at least 2048 bits. Ed25519 (`EdDSA`) is not supported yet.
+- Resolves **subjects** (RFC 9493): every simple format, complex subjects, aliases, the `scim`
+  format, and the conventions of early SSF drafts and of Keycloak behind explicit modes.
+- Knows the **event types** of SSF, CAEP, RISC and SCIM Events (RFC 9967) by URI and by alias
+  (`CaepSessionRevoked`), and lets you register aliases for vendor specific types. The **typed
+  handlers** `CaepHandler`, `RiscHandler` and `ScimHandler` dispatch by kind with typed access to
+  the payload (`event.credential_type`, `event.reason_admin`, `event.data`).
+- **Receives pushed SETs** (RFC 8935): checks the transmitter's `Authorization` header in constant
+  time, verifies, **skips SETs it has already processed** (`jti` de-duplication with a lease and
+  claim renewal, so a SET another instance is handling is left alone and one abandoned by a crash
+  is taken over; the instance that took it over is the one that records and acknowledges it, a
+  late instance whose handlers outlived the lease answers `503`), hands verified events to the
+  handlers, answers `202`, `400` with an error document, `401`, `413`, `500` or `503`. The
+  handlers run on the thread of the request, and an exception in one is a failed handler.
+- **Polls for SETs** (RFC 8936): short or long polling, acknowledgements and error reports ride on
+  the next request and wait in a `PollAckStore` until it succeeded, invalid SETs are reported with
+  their error code, `Retry-After` and `429` are honoured, the acknowledgements owed are flushed on
+  shutdown.
+- **Discovers the transmitter** from its `.well-known/ssf-configuration`, at the SSF location and
+  at the one OpenID providers tend to use, and holds its issuer and endpoints to `https` unless a
+  loopback address or `allow-insecure-http` says otherwise.
+- **Manages its stream** (SSF 1.0, section 8.1): looks a stream up by id, or reuses, updates or
+  creates the stream it wants, in the background with retries, learns the audience of the SETs
+  and the poll endpoint from it, refuses every stream the transmitter returns with another issuer,
+  validates **verification events** by stream and state, and deletes the stream on shutdown when
+  asked. The management and poll endpoints are called with a fixed token or one obtained with the
+  **client credentials grant**, renewed ahead of its expiry and after a `401`.
+- **Revokes access tokens and sessions**: `session-revoked` events fill a `TokenRevocationStore`;
+  `EasySsf::Rack::RevocationMiddleware`, `EasySsf::Rack.revocation_guard` and
+  `EasySsf.reject_if_revoked` reject tokens with that `sid` or that `sub` issued up to the event.
+  A `SessionTerminator` ends server-side sessions as the event arrives; `EasySsf.subject_matches?`
+  tells which sessions belong to the subject of an event, `scim` subjects included.
+- **Keeps its state behind three store interfaces**, `JtiDedupStore`, `TokenRevocationStore` and
+  `PollAckStore`: in memory by default, replaceable by implementations over the data store of the
+  application, so that a SET pushed to one instance is handled once and acknowledged by whichever
+  instance polls next.
+- Records **metrics** through the `Metrics` interface under the Java names and reports its
+  **health** per transmitter: metadata resolved, stream registered, last poll.
+
+## Getting started
+
+```ruby
+# Gemfile
+gem "easyssf-receiver"
+
+group :test do
+  gem "easyssf-test"
+end
+```
+
+The configuration keys are those of the Spring Boot starter and the .NET options, in kebab-case
+(snake_case is accepted too, Symbols as well as Strings), under `easyssf.receiver`;
+`EasySsf::ReceiverConfig.from_hash` reads them from any Hash, a parsed YAML or JSON file, with
+durations as `"30s"` or `"24h"`. A key the receiver does not know is a configuration error that
+names the key it resembles (a typo in `push.expected-auth-header` would otherwise leave the push
+endpoint without the header it expects); `from_hash(..., strict: false)` ignores unknown keys, as
+the Spring Boot, .NET and Go bindings do:
+
+```yaml
+# config.yaml
+easyssf:
+  receiver:
+    transmitter-issuer: https://idp.example/realms/demo   # required
+    expected-audience: https://my-app.example             # or let the receiver register the stream
+    push:
+      expected-auth-header: Bearer s3cr3t                 # recommended
+```
+
+```ruby
+require "yaml"
+require "easyssf/receiver"
+require "easyssf/receiver/rack"
+
+settings = YAML.safe_load_file("config.yaml").dig("easyssf", "receiver")
+config = EasySsf::ReceiverConfig.from_hash(settings)
+
+credentials_changed = ->(context) { puts "credentials of #{context.subject.sub} changed" }
+receiver = EasySsf::Receiver.new(config, handlers: [EasySsf.for_event("CaepCredentialChange", credentials_changed)])
+# the configuration is validated, every failure at once (EasySsf::ConfigurationError)
+
+receiver.start # registers the stream, starts polling; returns at once
+
+push = EasySsf::Rack.push_app_for(receiver) # a Rack application for POST /ssf/push
+
+# after the middleware that validated the access token and left its claims in the env
+token_claims = lambda do |env|
+  claims = env["myapp.jwt_claims"]
+  claims && EasySsf::TokenClaims.new(issuer: claims["iss"], subject: claims["sub"],
+                                     session_id: claims["sid"], issued_at: Time.at(claims["iat"]))
+end
+api = EasySsf::Rack::RevocationMiddleware.new(api, store: receiver.token_revocation_store, extract: token_claims)
+
+health = receiver.health # healthy, degraded or unhealthy, per transmitter
+
+receiver.close # stops (sends the acknowledgements it owes) and closes its own HTTP client
+```
+
+YAML has no placeholders: keep a secret out of the file by running it through ERB first, as Rails
+does for its own configuration files (`expected-auth-header: "Bearer <%= ENV.fetch("SSF_PUSH_SECRET") %>"`):
+
+```ruby
+require "erb"
+require "yaml"
+
+settings = YAML.safe_load(ERB.new(File.read("config.yaml")).result).dig("easyssf", "receiver")
+```
+
+Nothing is started and no transmitter is called by `Receiver.new`; the push handler works at once.
+`start` returns at once: the stream registration and the polling run on threads of the receiver.
+`stop` ends the background work and leaves the receiver ready for another `start`; `close` stops
+it and closes the `Faraday::Connection` it made for itself (a connection given as `http_client:`
+is yours and stays as it is), after which it cannot start again (`EasySsf::ReceiverClosedError`).
+`receiver.run { ... }` starts the receiver, yields it and closes it when the block returns or
+raises; `EasySsf::Receiver.open(config, ...) { |receiver| ... }` builds it first. When a
+transmitter fails to start, the ones started before it are stopped again and `start` can be tried
+again.
+
+The threads of the receiver do not survive `fork`. With a forking server (Puma in cluster mode,
+Unicorn, Passenger) the receiver may be built before the fork, but it is started in the worker,
+see [Rails](#rails).
+
+To poll instead of being pushed to, and to let the receiver register its own stream:
+
+```yaml
+easyssf:
+  receiver:
+    transmitter-issuer: https://idp.example/realms/demo
+    delivery-method: poll
+    stream:
+      management: receiver
+      events-requested: [CaepSessionRevoked, CaepCredentialChange]
+    poll:
+      long-polling: true
+    oauth2:
+      token-uri: https://idp.example/realms/demo/protocol/openid-connect/token
+      client-id: my-app
+      client-secret: "..."
+```
+
+The audience of the stream is learned from the registration, so `expected-audience` is not needed;
+until the stream is registered, SETs are left for redelivery (`503`). See [Polling](#polling).
+
+Every setting, with its default, is listed in [Configuration](#configuration) below and
+documented on `EasySsf::ReceiverConfig` and its sections; the keys are those of the Java starter
+and of the Go, .NET, Rust and Python ports.
+
+### Calls to the transmitter
+
+The HTTP client is a `Faraday::Connection`: `Receiver.new(config, http_client: connection)` uses
+yours, with its adapter, proxy, TLS settings and middleware; without one the receiver makes a
+connection with Faraday's default adapter and no middleware. Do not add a middleware that follows
+redirects or raises on error statuses: the receiver follows redirects itself and reads responses
+whatever their status.
+
+```ruby
+require "faraday"
+
+connection = Faraday.new(ssl: { ca_file: "/etc/ssl/certs/internal-ca.pem" }) do |faraday|
+  faraday.adapter Faraday.default_adapter
+end
+receiver = EasySsf::Receiver.new(config, http_client: connection)
+```
+
+The timeout of `easyssf.receiver.http.timeout` applies per call, so that a long poll can wait
+longer. A response body larger than `easyssf.receiver.http.max-response-size` (4MB by default) is
+not buffered: the call fails with `EasySsf::ResponseTooLargeError`, as if the transmitter were
+unavailable, and is not tried again.
+
+A management, metadata or JWK Set call that fails with a connection error or a `408`, `429`,
+`500`, `502`, `503` or `504` is tried again, twice by default, after a quarter of a second
+doubling up to five seconds or the `Retry-After` the transmitter sends
+(`easyssf.receiver.http.retry.max-retries`, `initial-backoff`, `max-backoff`; `max-retries: 0`
+turns it off). Poll requests are not retried: the poller has its interval and pauses on
+`Retry-After`. The stream registrar keeps retrying a failed registration regardless.
+
+Every endpoint of a transmitter, configured or taken from its metadata or stream, must use
+`https`, or `http` on loopback (`allow-insecure-http` lifts that, for development only); the poll
+endpoint is checked before every request that carries the access token, also the one that flushes
+the acknowledgements on shutdown. A redirect is followed only within the origin of the request,
+the same scheme, host and port, and only to a scheme the policy allows: an `https` endpoint cannot
+send the receiver's token to `http`, to another host or to another port.
+
+Every call to a transmitter goes through an `EasySsf::Authorizer`: the bearer token of its
+`TokenProvider`, and the headers of `easyssf.receiver.headers` (an API key, a tenant), which are
+sent with every call including those for metadata and keys. For headers on particular endpoints
+only, or anything else a transmitter wants, compose `StaticHeaders`, `EndpointHeaders` and your
+own `AuthorizerFunc` with `Authorizers` and give the result to the `StreamClient` and `Poller` of
+a transmitter in a customizer (see [Several transmitters](#several-transmitters)).
+
+### Logging
+
+The library logs to a stdlib `Logger`: `EasySsf.logger`, a `Logger` on `$stderr` at `WARN` until
+replaced. Every component also takes a `logger:` of its own.
+
+```ruby
+require "logger"
+
+EasySsf.logger = Logger.new($stdout, level: Logger::INFO) # or Rails.logger
+receiver = EasySsf::Receiver.new(config, logger: Logger.new("log/ssf.log"))
+```
+
+Attributes follow the message as `key=value` pairs (`jti=... transmitter=...`). Secrets (the
+client secret, access tokens, the expected `Authorization` header) and SETs are neither logged nor
+shown by `inspect`.
+
+### Configuration
+
+Every setting of `easyssf.receiver`, with its default, as `EasySsf::ReceiverConfig.from_hash`
+reads it (kebab-case as shown, snake_case is accepted too; durations as `"30s"`, `"1h30m"`,
+`"250ms"` or a number of seconds; data sizes as `"4MB"`, `"512KB"` or a number of bytes, the
+units binary multiples as in Spring's `DataSize`). The settings of a transmitter, from
+`transmitter-issuer` to `push.delivery-endpoint-url`, repeat under `transmitters.<name>` for each
+further transmitter; the one at the root is named `default`. Lists that are empty mean the default
+given here. `ReceiverConfig#validate` reports every failure at once with its key
+(`EasySsf::ConfigurationError#failures`); `Receiver.new` calls it. In code, the same settings are
+keyword arguments and accessors in snake_case with durations in seconds:
+`EasySsf::ReceiverConfig.new(transmitter_issuer: "...")`, `config.poll.interval = 30`.
+
+| Setting | Default | |
+|---|---|---|
+| `enabled` | `true` | Switches the receiver off entirely when `false`: `Receiver.new` raises `EasySsf::ReceiverDisabledError`. |
+| `transmitter-issuer` | | Issuer of the transmitter, must match `iss` of every SET. An `https` URL without query or fragment; `http` only on loopback addresses or with `allow-insecure-http`. Required unless transmitters are configured by name. |
+| `transmitter-metadata-url` | derived | By default `<host>/.well-known/ssf-configuration<issuer-path>` (SSF 1.0, section 7.2), falling back to `<issuer>/.well-known/ssf-configuration`. |
+| `transmitter-jwks-url` | from metadata | Skips metadata discovery for the keys when set. |
+| `allow-insecure-http` | `false` | Accepts `http` for the transmitter issuer and the endpoints it publishes on any host, with a warning on startup. For development only. |
+| `expected-audience` | | Every SET must contain it in `aud`. Without it, the audience of the stream the receiver registers or looks up is used, and SETs that arrive before the stream is known are left for redelivery (503). Without either the configuration is invalid, unless `set-validation.allow-any-audience` is set. |
+| `delivery-method` | `push` | `push` or `poll`. |
+| `transmitter-access-token` | | Static access token for stream management and polling. |
+| `headers.<name>` | | Headers sent with every call to the transmitter, metadata and keys included (an API key, a tenant). |
+| `oauth2.token-uri` | | Token endpoint for the client credentials grant. |
+| `oauth2.client-id` | | Required with `token-uri` unless `transmitter-access-token` is set. |
+| `oauth2.client-secret` | | |
+| `oauth2.scopes` | | List of scopes to request. |
+| `oauth2.client-authentication-method` | `client_secret_basic` | `client_secret_basic` or `client_secret_post`. |
+| `oauth2.expiry-safety-window` | `30s` | How long before its expiry an access token is renewed, at most a quarter of its lifetime. |
+| `oauth2.additional-parameters.<name>` | | Form parameters sent with the token request in addition to the grant. |
+| `stream.management` | `none` | `receiver` makes the application create or update its stream on startup. |
+| `stream.id` | | Stream created at the transmitter, looked up on startup. |
+| `stream.events-requested` | | For a stream managed by the receiver; aliases or URIs. None are requested while empty. |
+| `stream.description` | | For a stream managed by the receiver. |
+| `stream.delete-on-shutdown` | `false` | For a stream managed by the receiver. |
+| `poll.endpoint-url` | from the stream | |
+| `poll.auto-startup` | `true` | Otherwise the application polls by calling `Poller#poll_now`. |
+| `poll.interval` | `10s` | |
+| `poll.initial-delay` | `0s` | |
+| `poll.max-events` | `100` | SETs per request. |
+| `poll.long-polling` | `false` | Keep one request outstanding that the transmitter holds until SETs are available, instead of polling every `interval`. |
+| `poll.long-polling-hold` | `30s` | How long the transmitter holds a long poll request, agreed with it; the request waits that long plus a margin. |
+| `poll.rate-limit.fallback-backoff` | `0s` | Pause after a `429` without `Retry-After`; `0s` means the next poll comes at the regular interval. |
+| `poll.rate-limit.max-backoff` | `5m` | Longest pause a `Retry-After` header or the fallback can cause. |
+| `set-validation.accepted-algorithms` | `RS256` | JWS algorithms accepted for SETs; asymmetric ones only (`RS256`, `RS384`, `RS512`, `PS256`, `PS384`, `PS512`, `ES256`, `ES384`, `ES512`). `EdDSA` is a configuration error in this port. |
+| `set-validation.min-rsa-key-size` | `2048` | `0` disables the check. |
+| `set-validation.require-type-header` | `true` | Requires `typ: secevent+jwt`. |
+| `set-validation.subject-compatibility` | `strict` | Requires the top-level `sub_id` claim of SSF 1.0. `legacy` accepts SETs of transmitters following earlier drafts, which put the subject into the event. |
+| `set-validation.clock-skew` | `1m` | Tolerance for `iat` in the future. |
+| `set-validation.allow-any-audience` | `false` | Accepts SETs with any `aud` when no audience is configured or known from a stream. For a transmitter that sends no `aud` only; with it the receiver also accepts SETs the transmitter issued for other receivers. |
+| `push.endpoint-path` | `/ssf/push` | Where the application mounts the push endpoint (`Receiver#push_endpoint_path`). Read at the root only: one endpoint serves every transmitter. |
+| `push.expected-auth-header` | | Exact `Authorization` header value the transmitter must send. |
+| `push.delivery-endpoint-url` | | How the transmitter reaches the push endpoint; required for a stream managed by the receiver with push delivery. |
+| `transmitters.<name>` | | A further transmitter, with the settings from `transmitter-issuer` to `push.delivery-endpoint-url`. |
+| `understood-subject-members` | `user`, `session`, `device`, `application`, `tenant`, `org_unit`, `group` | The members of a complex subject the application interprets; a SET with a member the transmitter declared critical that is not listed is rejected. |
+| `event-aliases.<alias>` | | Aliases for event type URIs, e.g. `AcmeLogin: https://events.acme.example/login`, usable wherever an event type is named. Registered only after the whole configuration passed validation. |
+| `http.timeout` | `5s` | Timeout per call to the transmitter; a long poll waits its hold time plus a margin regardless. |
+| `http.user-agent` | | `User-Agent` header for calls to the transmitter; the one of Faraday when not set. |
+| `http.max-response-size` | `4MB` | Largest response body accepted from the transmitter (metadata, JWK Set, token, stream configurations, poll responses); a larger one fails the call as if the transmitter were unavailable. |
+| `http.retry.max-retries` | `2` | Retries of a management, metadata or JWK Set call that failed with a connection error or a `408`, `429`, `500`, `502`, `503` or `504`; `0` turns them off. Poll requests are never retried. |
+| `http.retry.initial-backoff` | `250ms` | Pause before the first retry, doubling up to `max-backoff` or the `Retry-After` the transmitter sends. |
+| `http.retry.max-backoff` | `5s` | |
+| `dedup.enabled` | `true` | |
+| `dedup.capacity` | `10000` | Size of the in-memory `jti` store. |
+| `dedup.lease` | `1m` | How long a SET counts as being handled by the instance that claimed it without renewing the claim, which it does every third of this time while its handlers run. |
+| `dedup.retention` | `168h` | How long a durable store remembers a processed SET. Validated, but not used by the in-memory store, which is bounded by `capacity`. |
+| `revocation.enabled` | `true` | Record revocations and reject tokens of revoked sessions and users. |
+| `revocation.session-event-types` | `CaepSessionRevoked` | Events that revoke the session they name, or the user if they name none. |
+| `revocation.user-event-types` | | Events that revoke the user they name, session or not; `CaepCredentialChange` for cookie sessions. |
+| `revocation.ttl` | `24h` | How long a revocation is remembered; at least the longest access token or cookie lifetime, or a revoked token is accepted again once the revocation is forgotten. |
+| `session-termination.enabled` | `true` | End server-side sessions through the `session_terminator:` given to `Receiver.new`. |
+| `session-termination.session-event-types` | `CaepSessionRevoked` | Events that terminate the session (or user sessions) of their subject. |
+| `session-termination.user-event-types` | `CaepCredentialChange` | Events that terminate all sessions of their subject's user. |
+| `session-termination.scim-attribute-claims.<attribute>` | `externalId: sub`, `id: sub`, `userName: preferred_username` | Attributes of the `scim` subject of a SCIM Event and the claim of the logged-in user each is compared with. |
+| `data.enabled` | `true` | The `data` settings are those of the database stores of the other ports. They are read and validated so that one configuration file serves every port; this port has no database stores yet and nothing uses them. |
+| `data.initialize-schema` | `embedded` | `embedded`, `always` or `never`. |
+| `data.table-prefix` | `EASYSSF_` | Letters, digits, `_` and `.` only. |
+| `data.cleanup-interval` | `15m` | |
+| `data.ack-retention` | `168h` | |
+| `data.ack-delete-batch-size` | `100` | |
+
+## Handlers
+
+A handler is anything that responds to `call` (a Proc, a Method, an object) or an object with a
+`handle(context)` method. It is given the `EasySsf::EventContext` of a verified SET. Every handler
+is called for every SET, in order, after the built-in revocation and session termination handlers;
+`EasySsf.for_event` filters by event type, alias or URI, and takes a handler or a block:
+
+```ruby
+class Audit
+  def handle(context)
+    context.event_types.each do |event_type|
+      puts "#{EasySsf::EventTypes.alias_of(event_type)} #{context.idempotency_key} via #{context.delivery_method}"
+    end
+  end
+end
+
+step_up = EasySsf.for_event("CaepAssuranceLevelChange") do |context|
+  payload = context.event("CaepAssuranceLevelChange") # the payload, a Hash with String keys
+  subject = context.subject                           # the sub_id of the SET, resolved
+  at = context.event_timestamp("CaepAssuranceLevelChange")
+  puts "#{subject.sub} is at #{payload["current_level"]} since #{at}"
+end
+
+receiver = EasySsf::Receiver.new(config, handlers: [Audit.new, step_up])
+```
+
+A handler runs on the thread that delivered its SET: the thread of the request for push, the
+thread of the poller for poll. Several SETs are handled at once, so a handler has to be safe
+for concurrent use.
+
+**Handlers must be idempotent.** A SET is handled at least once: when any handler raises, the push
+endpoint answers `500` (a poller does not acknowledge the SET), the transmitter delivers the SET
+again and every handler runs again. Key side effects outside the receiver's stores by
+`context.idempotency_key`, the issuer and `jti` of the SET.
+
+`context.event_token` is the `EasySsf::EventToken` itself: `jti`, `issuer`, `issued_at`,
+`audience`, `txn`, `events` (payloads by event type URI) and the raw `claims`.
+
+### Typed handlers
+
+`CaepHandler`, `RiscHandler` and `ScimHandler` have one method per kind of event. Subclass one,
+override the methods the application acts on and wrap it with `EasySsf.caep_handler`,
+`risc_handler` or `scim_handler`:
+
+```ruby
+class StepUp < EasySsf::CaepHandler
+  def on_assurance_level_change(event, context)
+    return unless event.change_direction == "decrease"
+
+    puts "require a step-up for #{context.subject.sub} to #{event.current_level}"
+  end
+end
+
+class Accounts < EasySsf::RiscHandler
+  def on_account_disabled(event, context)
+    puts "disable #{context.subject.email}: #{event.reason}"
+  end
+end
+
+class Directory < EasySsf::ScimHandler
+  def on_create(event, _context)
+    puts "create #{event.subject.uri}: #{event.data.inspect}" if event.full?
+  end
+
+  def on_delete(event, _context)
+    puts "delete #{event.subject.uri}"
+  end
+end
+
+receiver = EasySsf::Receiver.new(
+  config,
+  handlers: [EasySsf.caep_handler(StepUp.new), EasySsf.risc_handler(Accounts.new), EasySsf.scim_handler(Directory.new)]
+)
+```
+
+The event (`EasySsf::Caep::Event`, `Risc::Event`, `Scim::Event`) gives typed access to the
+payload (`event.kind`, `event.event_timestamp`, `event.initiating_entity`, `event.reason_admin`,
+`event.credential_type`, `event.payload` for everything else); a SCIM event carries the SCIM
+resource it is about as `event.subject`. An event type in the CAEP or RISC namespace this version
+does not know goes to `on_other_caep_event` or `on_other_risc_event`. A handler that also defines
+`on_caep_event` (`on_risc_event`, `on_scim_event`) sees every event of its family through that
+method instead and dispatches with `EasySsf.dispatch_caep_event(self, event, context)` when it
+wants to. A class that cannot subclass the handler defines only the methods it acts on.
+
+### Subjects
+
+`context.subject` is an `EasySsf::Subject`, the top-level `sub_id` of the SET resolved: a simple
+identifier (RFC 9493) or a complex subject whose members are identifiers.
+
+```ruby
+subject = EasySsf::Subject.from_claims(
+  {
+    "format" => "complex",
+    "user" => { "format" => "iss_sub", "iss" => "https://idp.example/realms/demo", "sub" => "alice" },
+    "session" => { "format" => "opaque", "id" => "session-1" },
+    "tenant" => { "format" => "opaque", "id" => "acme" }
+  }
+)
+subject.sub          # => "alice"
+subject.issuer       # => "https://idp.example/realms/demo"
+subject.session_id   # => "session-1"
+subject.email        # => nil, the user is not identified by an email address
+subject.complex?     # => true
+subject.tenant.value # => "acme", an EasySsf::SubjectIdentifier
+subject.member_names # => ["session", "tenant", "user"]
+subject.raw          # the claim as received
+```
+
+`user_identifier` and `session` are the identifiers the receiver acts on; `user`, `session`,
+`device`, `application`, `tenant`, `org_unit` and `group` are the members of a complex subject,
+`member(name)` any other. A simple `opaque` identifier does not tell whether it names a user or a
+session: it is `subject.opaque_id`, and the built-in handlers treat it as both. The `aliases`
+format matches if any of its identifiers does, a `scim` identifier is read with
+`EasySsf::Scim::ScimSubject.of(subject)` (`uri`, `resource_type`, `id`, `external_id`).
+
+Two conventions are tolerated. Keycloak reports the revocation of all sessions of a user with a
+session whose identifier is `ALL`; such a subject is resolved as one that names only the user.
+Transmitters following earlier SSF drafts put the subject into the event instead of the top-level
+`sub_id`; their SETs are rejected unless `set-validation.subject-compatibility` is `legacy`, and
+`context.subject_for(event_type)` then returns the subject of the event.
+
+`EasySsf::Subjects` builds identifiers, for tests and for `StreamClient#add_subject`:
+`Subjects.iss_sub(issuer, sub)`, `email`, `opaque`, `phone_number`, `account`, `did`, `uri`,
+`scim`, `aliases` and `complex_subject(user:, session:)`.
+
+## Rack
+
+`require "easyssf/receiver/rack"` adds `EasySsf::Rack`. It speaks the Rack protocol without
+requiring the rack gem; the header names of its responses are lowercase, as Rack 3 requires.
+
+| | |
+|---|---|
+| `EasySsf::Rack.push_app_for(receiver)` | The push endpoint as a Rack application, to be mounted at `receiver.push_endpoint_path`. `POST` with the SET as body; any other method is answered with `405`. One endpoint serves every configured transmitter. |
+| `EasySsf::Rack.health_app(receiver)` | `GET` or `HEAD` answers the health as JSON: `200` while healthy or degraded, `503` when unhealthy. See [Metrics and health](#metrics-and-health). |
+| `EasySsf::Rack::RevocationMiddleware` | Rejects requests whose access token was revoked, for everything behind it. See [Revoking access tokens](#revoking-access-tokens). |
+| `EasySsf::Rack.revocation_guard(receiver) { \|env\| ... }` | The same check as a callable for single routes: `nil` for a request that may pass, the Rack response otherwise. |
+| `EasySsf::Rack.start(receiver)` | `receiver.start`, and `receiver.close` in an `at_exit` hook of the process that called it. Returns the receiver. |
+| `EasySsf::Rack.push_app(push_handler)` | The push endpoint for a `PushHandler` assembled by hand. |
+
+The transmitter authenticates with its `Authorization` header and the SET with its signature, so
+the push route belongs outside the authentication of the application, and outside CSRF protection.
+
+```ruby
+# config.ru
+require "yaml"
+require "easyssf/receiver/rack"
+
+config = EasySsf::ReceiverConfig.from_hash(YAML.safe_load_file("config.yaml").dig("easyssf", "receiver"))
+receiver = EasySsf::Rack.start(EasySsf::Receiver.new(config, handlers: [->(context) { puts context.event_types }]))
+
+# what your authentication left in the env for a request with a valid access token
+token_claims = ->(env) { env["myapp.token_claims"] }
+
+map(receiver.push_endpoint_path) { run EasySsf::Rack.push_app_for(receiver) } # POST /ssf/push
+map("/health") { run EasySsf::Rack.health_app(receiver) }                     # GET /health
+map("/api") do
+  use Authentication # yours: validates the access token, sets env["myapp.token_claims"]
+  use EasySsf::Rack::RevocationMiddleware, store: receiver.token_revocation_store, extract: token_claims
+  run Api
+end
+```
+
+`EasySsf::Rack.start` in a `config.ru` is right for a server that does not fork (Puma in single
+mode, Falcon, WEBrick). The `at_exit` hook only acts in the process that called `start`. With a
+forking server start the receiver in the worker, as shown for [Rails](#rails). A push receiver
+that neither registers nor looks up its stream (no `stream.management`, no `stream.id`) has no
+background work and needs no `start` at all.
+
+### Rails
+
+There is no Rails engine yet; three small files do what one would. The configuration, per
+environment, with ERB for the secrets:
+
+```yaml
+# config/easyssf.yml
+production:
+  transmitter-issuer: https://idp.example/realms/demo
+  transmitter-access-token: <%= ENV["SSF_TRANSMITTER_TOKEN"] %>
+  stream:
+    management: receiver
+    events-requested: [CaepSessionRevoked, CaepCredentialChange]
+  push:
+    delivery-endpoint-url: https://my-app.example/ssf/push
+    expected-auth-header: Bearer <%= ENV["SSF_PUSH_SECRET"] %>
+```
+
+An initializer builds the receiver. Building does not call the transmitter and starts no thread,
+so it is safe in every process that loads the application (the console, a rake task, the Puma
+master):
+
+```ruby
+# config/initializers/easyssf.rb
+require "easyssf/receiver/rack"
+
+EasySsf.logger = Rails.logger
+
+config = EasySsf::ReceiverConfig.from_hash(Rails.application.config_for(:easyssf))
+session_revoked = EasySsf.for_event("CaepSessionRevoked") do |context|
+  Rails.logger.info("session #{context.subject.session_id} of #{context.subject.sub} was revoked")
+end
+Rails.application.config.x.ssf_receiver = EasySsf::Receiver.new(config, handlers: [session_revoked])
+```
+
+The routes mount the push endpoint and the health. A mounted Rack application is outside the
+controllers, so neither their authentication nor CSRF protection applies to it:
+
+```ruby
+# config/routes.rb
+Rails.application.routes.draw do
+  receiver = Rails.application.config.x.ssf_receiver
+  mount EasySsf::Rack.push_app_for(receiver), at: receiver.push_endpoint_path
+  mount EasySsf::Rack.health_app(receiver), at: "/ssf/health"
+end
+```
+
+The receiver is started in the process that serves requests. With Puma in cluster mode that is
+the worker, after the fork, because threads do not survive it:
+
+```ruby
+# config/puma.rb
+workers 2
+preload_app!
+
+before_worker_boot { Rails.application.config.x.ssf_receiver.start }    # on_worker_boot before Puma 7
+before_worker_shutdown { Rails.application.config.x.ssf_receiver.stop } # on_worker_shutdown before Puma 7
+```
+
+Without workers (Puma in single mode, the default of a new Rails application) the worker hooks do
+not run; start the receiver once the application is initialized instead. `after_initialize` also
+runs in the console and in rake tasks, so guard it. `Rails::Server` is defined when the
+application is started with `bin/rails server`; when Puma is started directly, use a condition of
+your own, an environment variable for example:
+
+```ruby
+# config/initializers/easyssf.rb, continued: for a server that does not fork
+Rails.application.config.after_initialize do
+  EasySsf::Rack.start(Rails.application.config.x.ssf_receiver) if defined?(Rails::Server)
+end
+```
+
+A receiver that polls, started in every worker, polls the same stream from every worker; see
+[Sharing state between instances](#sharing-state-between-instances) before running more than one.
+
+To reject the access tokens of revoked sessions in controllers, call the store where the token
+was validated:
+
+```ruby
+class ApiController < ActionController::API
+  before_action :reject_revoked_token
+
+  private
+
+  def reject_revoked_token
+    store = Rails.application.config.x.ssf_receiver.token_revocation_store
+    return unless EasySsf.reject_if_revoked(store, token_claims)
+
+    response.set_header("WWW-Authenticate", EasySsf::REVOKED_WWW_AUTHENTICATE)
+    head :unauthorized
+  end
+
+  # the claims of the access token your authentication validated, nil for a request without one
+  def token_claims
+    claims = request.env["myapp.jwt_claims"]
+    claims && EasySsf::TokenClaims.new(issuer: claims["iss"], subject: claims["sub"],
+                                       session_id: claims["sid"], issued_at: Time.at(claims["iat"]))
+  end
+end
+```
+
+### Sinatra
+
+```ruby
+require "sinatra/base"
+require "easyssf/receiver/rack"
+
+class Api < Sinatra::Base
+  RECEIVER = EasySsf::Rack.start(EasySsf::Receiver.new(SSF_CONFIG))
+  PUSH = EasySsf::Rack.push_app_for(RECEIVER)
+  HEALTH = EasySsf::Rack.health_app(RECEIVER)
+  REJECT_REVOKED = EasySsf::Rack.revocation_guard(RECEIVER) { |env| env["myapp.token_claims"] }
+
+  post(RECEIVER.push_endpoint_path) { PUSH.call(env) }
+  get("/health") { HEALTH.call(env) }
+
+  before("/api/*") do
+    rejected = REJECT_REVOKED.call(env)
+    halt(*rejected) if rejected
+  end
+
+  get("/api/orders") { '["order-1"]' }
+end
+```
+
+The guard is kept in a constant, not in a setting: Sinatra calls a Proc given to `set` when the
+setting is read. Sinatra's default `protection` lets the push request through. Mounting the
+applications in `config.ru` with `map`, as in [Rack](#rack), works as well.
+
+### Any framework
+
+`PushHandler#handle(authorization_header, body)` returns a `PushResponse` with a status and an
+optional JSON body, for a framework that is not Rack or a transport that is not HTTP:
+
+```ruby
+response = receiver.push_handler.handle(authorization_header, body)
+status = response.status      # 202, 400, 401, 413, 500 or 503
+document = response.body_bytes # the error document as JSON, nil without one
+# send document as application/json with Content-Language: en
+```
+
+`receiver.processor.process(encoded_set, :push)` is the step below: it verifies and handles a SET
+received any other way and raises `RejectedError` (with the RFC 8935 `code`),
+`TransmitterUnavailableError`, `InProgressError`, `HandlingError` or `StoreError`.
+
+Assembling the parts by hand reads like the plain Java section of the Java README: a `JwtVerifier`
+over a `JwkSetSource`, a `Processor` with a `JtiDedupStore` and handlers, a `PushHandler` over the
+processor, a `StreamClient` with a `StreamRegistrar`, a `Poller`; see
+`easyssf-receiver/test/test_processor.rb`, `test_stream.rb` and `test_poll.rb`.
+
+## Polling
+
+With `delivery-method: poll` the receiver fetches the SETs from the poll endpoint of its stream
+(RFC 8936) on a thread of its own. A process that only polls needs no web server:
+
+```ruby
+config = EasySsf::ReceiverConfig.from_hash(YAML.safe_load_file("config.yaml").dig("easyssf", "receiver"))
+receiver = EasySsf::Receiver.new(config, handlers: [->(context) { puts context.event_types }])
+receiver.run do
+  sleep # until the process is interrupted; the receiver is closed on the way out
+end
+```
+
+- The poll endpoint is the one of the stream the receiver registers or looks up, or
+  `poll.endpoint-url`.
+- Short polling asks every `poll.interval`. With `poll.long-polling` one request stays outstanding
+  and the transmitter holds it for up to `poll.long-polling-hold` until SETs are available.
+- A SET is acknowledged with the next request once its handlers succeeded. A SET that fails
+  verification is reported to the transmitter with its error code (`setErrs`). A SET whose handler
+  raised is not acknowledged and comes again.
+- The acknowledgements owed wait in the `PollAckStore`; `stop` and `close` send them with a last
+  request.
+- A `429` or a `Retry-After` header pauses the poller, for at most `poll.rate-limit.max-backoff`.
+
+With `poll.auto-startup: false` the receiver does not poll by itself; the application calls
+`poll_now`, from a scheduled job for example. It returns the number of SETs fetched and raises
+`EasySsf::PollError` when the request failed:
+
+```ruby
+poller = receiver.transmitter("default").poller
+fetched = poller.poll_now
+```
+
+## Stream management
+
+| Configuration | What the receiver does on `start` |
+|---|---|
+| neither `stream.management` nor `stream.id` | Nothing: the stream is configured at the transmitter, the receiver is told its audience (`expected-audience`) and, for poll, its endpoint (`poll.endpoint-url`). |
+| `stream.id` | Looks the stream up and learns its audience and poll endpoint from it. |
+| `stream.management: receiver` | Reuses the stream it already has at the transmitter, brings it in line with the configuration (events requested, delivery, description), or creates it. Deletes it on `stop` with `stream.delete-on-shutdown`. |
+
+The registration runs on a thread and is retried until the transmitter answers, so the application
+starts without the transmitter. A stream the transmitter returns with another issuer than its own
+is refused. Until the stream is known, SETs cannot be checked for their audience and are left for
+redelivery.
+
+The `StreamClient` of a transmitter calls the management API directly: the status of the stream,
+its subjects, a verification event.
+
+```ruby
+transmitter = receiver.transmitter("default")
+stream_id = transmitter.stream.stream_id # nil until the stream is registered
+client = transmitter.stream_client
+
+client.status(stream_id).status # => "enabled"
+client.update_status(stream_id, EasySsf::StreamStatusValue::PAUSED, reason: "maintenance")
+client.update_status(stream_id, EasySsf::StreamStatusValue::ENABLED)
+
+alice = EasySsf::Subjects.email("alice@example.com")
+client.add_subject(stream_id, alice, verified: true)
+client.remove_subject(stream_id, alice)
+
+# asks for a verification event; the event that echoes the state is checked when it arrives
+state = transmitter.verification.request_verification(client, stream_id)
+```
+
+`client.streams`, `stream(id)`, `create_stream`, `update_stream`, `replace_stream` and
+`delete_stream` cover the configuration endpoint; a failed call raises `EasySsf::StreamError` with
+the HTTP `status`. A verification event is validated before the handlers see it: it has to name
+the stream of the receiver (`invalid_request` otherwise), and while the receiver waits for the
+answer to a verification request, a state the event echoes has to be the one it sent
+(`invalid_state` otherwise). An event with a state nobody asked for is accepted, as some
+transmitters add one to the verification events they initiate;
+`transmitter.verification.reject_unrequested_state = true` rejects it. Handle a verification event
+like any other, with `EasySsf.for_event("SsfStreamVerification")`.
+
+## Revoking access tokens
+
+A resource server validates access tokens locally and does not notice when the session behind one
+ends. With `revocation.enabled` (the default) the receiver records what `session-revoked` events
+revoke in its `TokenRevocationStore`: the session an event names (the `sid` of the tokens), or,
+if it names only a user, every token of that user (`sub`) issued up to the time of the event.
+`revocation.user-event-types` lists events that always revoke the user. A revocation is remembered
+for `revocation.ttl`, which has to cover the longest access token lifetime.
+
+The check comes after your authentication, which validated the token and knows its claims:
+
+```ruby
+# for everything behind it: 401 with WWW-Authenticate for a revoked token, 503 when the store fails
+use EasySsf::Rack::RevocationMiddleware, store: receiver.token_revocation_store do |env|
+  claims = env["myapp.jwt_claims"]
+  claims && EasySsf::TokenClaims.new(issuer: claims["iss"], subject: claims["sub"],
+                                     session_id: claims["sid"], issued_at: Time.at(claims["iat"]))
+end
+```
+
+```ruby
+# for single routes: nil, or the Rack response to answer with
+reject_revoked = EasySsf::Rack.revocation_guard(receiver) { |env| env["myapp.token_claims"] }
+rejected = reject_revoked.call(env)
+
+# anywhere else
+revoked = EasySsf.reject_if_revoked(receiver.token_revocation_store, token_claims)
+```
+
+A revoked token is answered with `401` and `WWW-Authenticate: Bearer error="invalid_token",
+error_description="The token was revoked"` (`EasySsf::REVOKED_WWW_AUTHENTICATE`), a failing store
+with `503`: a store that cannot answer must not let a revoked token through. A request without a
+token (the extractor returns `nil`) passes; whether anonymous requests are allowed is for the
+application to decide. Neither the middleware nor the guard validates tokens: an extractor that
+reads claims from the `Authorization` header has to verify the token first.
+
+Sessions and subjects are scoped to the issuer of their tokens. An event names it in an `iss_sub`
+identifier; for identifiers without one, the transmitter that sent the event is taken to be the
+issuer.
+
+## Ending sessions
+
+An application whose sessions are not access tokens (an OIDC client with a session cookie) gives
+the receiver a `session_terminator:` over its session store: an object with
+`terminate_sessions(subject)` or anything that responds to `call`, returning the number of
+sessions ended. `EasySsf.subject_matches?` compares the subject of an event with the claims of
+the ID token a user logged in with:
+
+```ruby
+terminate_sessions = lambda do |subject|
+  ended = sessions.select do |_id, session|
+    EasySsf.subject_matches?(subject, session.id_token_claims, name: session.username)
+  end
+  ended.each_key { |id| sessions.delete(id) }
+  ended.size
+end
+
+receiver = EasySsf::Receiver.new(config, session_terminator: terminate_sessions)
+```
+
+`easyssf.receiver.session-termination` says which events end which sessions (`CaepSessionRevoked`
+ends the session named, or all sessions of the user if it names none; `CaepCredentialChange` all
+sessions of the user) and how a `scim` subject is matched (`externalId` and `id` with `sub`,
+`userName` with `preferred_username` by default; `EasySsf.subject_matches_with?` takes other
+pairs). A session is matched by its `sid` and, if the event names an issuer, by `iss` as well; a
+user by `iss` and `sub`, by `email` ignoring case, or by the claim named like the format
+(`phone_number`). The terminator runs on the thread that handles the SET and has to be safe
+for concurrent use; one that raises leaves the SET for redelivery.
+
+## Sharing state between instances
+
+A SET is pushed to one instance of an application. The receiver keeps the processed SETs, the
+revocations and the acknowledgements a poller owes in the `JtiDedupStore`, `TokenRevocationStore`
+and `PollAckStore` it is given (`dedup_store:`, `revocation_store:`, `poll_ack_store:`), in memory
+by default (`InMemoryJtiDedupStore`, `InMemoryTokenRevocationStore`, `InMemoryPollAckStore`). This
+port ships no database stores yet; implement the three interfaces over your own data access
+(ActiveRecord, Sequel, Redis). Each is a module that documents the methods and their contract;
+including it is optional, the receiver only calls the methods:
+
+```ruby
+# Revocations in Redis, shared by every instance. The store is called from several threads.
+class RedisRevocationStore
+  include EasySsf::TokenRevocationStore
+
+  def initialize(redis, ttl:)
+    @redis = redis
+    @ttl = ttl
+  end
+
+  def revoke_session(issuer, session_id)
+    @redis.set(key("sid", issuer, session_id), "1", ex: @ttl)
+  end
+
+  def session_revoked?(issuer, session_id)
+    !@redis.get(key("sid", issuer, session_id)).nil?
+  end
+
+  # a production store keeps the most recent time atomically (a Lua script, or WATCH)
+  def revoke_subject(issuer, subject, revoked_at)
+    current = subject_revoked_at(issuer, subject)
+    revoked_at = current if current && current > revoked_at
+    @redis.set(key("sub", issuer, subject), revoked_at.to_f.to_s, ex: @ttl)
+  end
+
+  def subject_revoked_at(issuer, subject)
+    value = @redis.get(key("sub", issuer, subject))
+    value && Time.at(value.to_f).utc
+  end
+
+  private
+
+  def key(kind, issuer, id)
+    "ssf:revoked:#{kind}:#{issuer}:#{id}"
+  end
+end
+
+store = RedisRevocationStore.new(redis, ttl: config.revocation.ttl)
+receiver = EasySsf::Receiver.new(config, revocation_store: store)
+```
+
+| Interface | Methods |
+|---|---|
+| `EasySsf::JtiDedupStore` | `claim(token)` returns a `JtiClaim` (granted, in progress or processed), atomically; `processed(token, claim)`, `forget(token, claim)` and `renew(token, claim)` act only on the claim they are given, so that an instance whose handlers outlived the lease does not complete the claim of the instance that took the SET over. |
+| `EasySsf::TokenRevocationStore` | `revoke_session(issuer, session_id)`, `revoke_subject(issuer, subject, revoked_at)`, `session_revoked?(issuer, session_id)`, `subject_revoked_at(issuer, subject)`. |
+| `EasySsf::PollAckStore` | `record(issuer, ack)`, `pending(issuer, limit)`, `remove(issuer, jtis)`, `size(issuer)`; the entries are `EasySsf::PendingAck`. |
+
+Several Puma workers (or Unicorn or Passenger processes) are several instances: each process has
+its own receiver threads, and the in-memory stores are not shared between them. What that means,
+per feature:
+
+- **Push.** The transmitter's request reaches one worker, which verifies and handles the SET. A
+  redelivery may reach another worker, whose in-memory `JtiDedupStore` does not know the `jti`:
+  the handlers run again. That is why handlers must be idempotent; a shared store makes the
+  second delivery a no-op.
+- **Revocation.** A `TokenRevocationStore` in memory revokes tokens only on the worker that
+  received the SET; the other workers keep accepting them. Share the store, or run one worker,
+  when revocation matters.
+- **Stream registration.** Every worker that is started runs a `StreamRegistrar`. With
+  `stream.management: receiver` each looks the stream up and finds the one the first worker
+  registered, so one stream results; `delete-on-shutdown` then deletes it when the first worker
+  stops. Prefer a stream created at the transmitter (`stream.id`) with several workers, or let one
+  process own the stream.
+- **Polling.** Every worker polls the same stream. The transmitter hands a SET to one poll
+  request, so each SET is handled once, but the acknowledgements and the de-duplication of
+  redeliveries live in the worker that polled. With in-memory stores, run the poller in one
+  process (a separate process that only polls, see [Polling](#polling)) or share the
+  `PollAckStore` and `JtiDedupStore`.
+
+Threads of one process share one receiver and its stores; several threads per worker need
+nothing. Two layouts avoid all of this: one process per host behind a load balancer with shared
+stores, or a single process that polls next to the web workers that serve the push endpoint.
+
+## Several transmitters
+
+Further transmitters go under `easyssf.receiver.transmitters.<name>`, each with the settings of a
+transmitter; the one at `easyssf.receiver` is named `default` and may be left out. The issuer of a
+SET selects the transmitter that verifies it, and the one push endpoint authenticates each
+transmitter by its own header:
+
+```yaml
+easyssf:
+  receiver:
+    transmitter-issuer: https://idp.example/realms/demo
+    expected-audience: https://my-app.example
+    push:
+      expected-auth-header: Bearer s3cr3t
+    transmitters:
+      partner:
+        transmitter-issuer: https://partner.example/realms/demo
+        delivery-method: poll
+        transmitter-access-token: partner-token
+        stream:
+          id: stream-of-my-app
+```
+
+```ruby
+receiver = EasySsf::Receiver.new(config, handlers: [->(context) { puts context.event_token.issuer }])
+receiver.transmitters.map(&:name)                                           # => ["default", "partner"]
+receiver.transmitter("partner").issuer                                      # => "https://partner.example/realms/demo"
+receiver.transmitter_by_issuer("https://idp.example/realms/demo").name      # => "default"
+```
+
+An `EasySsf::Transmitter` holds what the receiver built for it: `config`, `metadata`, `keys`,
+`verifier`, `tokens`, `authorizer`, `stream_client`, `stream`, `verification`, `registrar`,
+`poller`. `transmitter_customizers:` replace parts of any transmitter before the receiver is
+assembled; each is called with every transmitter, `transmitter.name` tells which:
+
+```ruby
+pin_keys = lambda do |transmitter|
+  next unless transmitter.name == "partner"
+
+  # verify the SETs of this transmitter with keys from a file instead of its jwks_uri
+  transmitter.keys = EasySsf::StaticJwkSet.new(JSON.parse(File.read("partner-jwks.json")))
+  transmitter.verifier = EasySsf::JwtVerifier.new(
+    transmitter.issuer, transmitter.keys, EasySsf::VerifierOptions.new(expected_audiences: ["https://my-app.example"])
+  )
+end
+
+receiver = EasySsf::Receiver.new(config, transmitter_customizers: [pin_keys])
+```
+
+## Metrics and health
+
+`metrics:` takes an implementation of `EasySsf::Metrics`, called under the names of the Java
+library; subclass `NoopMetrics` and record what you need over your meter (OpenTelemetry,
+Prometheus, StatsD). The methods are called from several threads and must not block.
+
+```ruby
+class CountingMetrics < EasySsf::NoopMetrics
+  attr_reader :sets
+
+  def initialize
+    super
+    @lock = Mutex.new
+    @sets = Hash.new(0)
+  end
+
+  # easyssf.receiver.sets: outcome is one of EasySsf::SetOutcome ("handled", "duplicate", "invalid", ...)
+  def set_received(transmitter, delivery, outcome)
+    @lock.synchronize { @sets[[transmitter, delivery.to_s, outcome]] += 1 }
+  end
+end
+
+receiver = EasySsf::Receiver.new(config, metrics: CountingMetrics.new)
+```
+
+| Method | Metric |
+|---|---|
+| `set_received(transmitter, delivery, outcome)` | `easyssf.receiver.sets`, a counter of received SETs. The outcomes: `handled`, `duplicate`, `in-progress`, `invalid`, `unavailable`, `failed`, `unauthenticated`. |
+| `event_handled(transmitter, event_type, delivery)` | `easyssf.receiver.events`, a counter of handled events. |
+| `poll_completed(transmitter, duration, success)` | `easyssf.receiver.poll`, the duration of poll requests in seconds. |
+| `pending_acks_changed(transmitter, pending_acks)` | `easyssf.receiver.poll.pending-acks`, a gauge of the acknowledgements a poller owes. |
+
+`transmitter` is the issuer; `receiver.name_of(issuer)` gives the configured name for a label.
+
+`receiver.health` reports what the receiver knows without calling a transmitter:
+
+```ruby
+health = receiver.health
+health.status.to_s  # "healthy", "degraded" or "unhealthy": the worst of the transmitters
+health.description
+health.transmitters.each do |transmitter|
+  puts "#{transmitter.name}: #{transmitter.status} #{transmitter.stream_registration} #{transmitter.poll_error}"
+end
+JSON.generate(health.to_mapping) # what EasySsf::Rack.health_app answers
+```
+
+A transmitter is `healthy` once it was reached (its metadata was retrieved, its stream, if looked
+up or managed, is registered, and for poll the last poll succeeded), `degraded` while there was no
+contact yet (the application starts without the transmitter), and `unhealthy` when the last poll
+failed or the stream registration failed. `EasySsf::Rack.health_app` answers `503` only for
+`unhealthy`.
+
+## Testing your receiver
+
+`EasySsf::Testing::TestTransmitter` (gem `easyssf-test`, `require "easyssf/testing"`) signs SETs,
+serves its metadata and JWK Set, hands out access tokens and emulates the stream management and
+poll endpoints, all in-process through the `Faraday::Connection` it hands out: give it to the
+receiver as its HTTP client, no socket is involved and the connection refuses every other host.
+
+```ruby
+require "minitest/autorun"
+require "rack/mock_request"
+require "easyssf/receiver/rack"
+require "easyssf/testing"
+
+class SessionRevokedTest < Minitest::Test
+  include EasySsf::Testing::Waiting # eventually, during
+
+  def test_a_pushed_session_revoked_event_revokes_the_session
+    transmitter = EasySsf::Testing::TestTransmitter.new
+    config = EasySsf::ReceiverConfig.new(transmitter_issuer: transmitter.issuer,
+                                         expected_audience: EasySsf::Testing::AUDIENCE)
+    receiver = EasySsf::Receiver.new(config, http_client: transmitter.client)
+    subject = EasySsf::Subjects.complex_subject(user: EasySsf::Subjects.iss_sub(transmitter.issuer, "alice"),
+                                                session: EasySsf::Subjects.opaque("session-1"))
+    encoded_set = transmitter.set("CaepSessionRevoked", subject)
+
+    response = Rack::MockRequest.new(EasySsf::Rack.push_app_for(receiver)).post("/ssf/push", input: encoded_set)
+
+    assert_equal 202, response.status
+    assert receiver.token_revocation_store.session_revoked?(transmitter.issuer, "session-1")
+  end
+
+  def test_a_polled_set_is_handled_and_acknowledged
+    transmitter = EasySsf::Testing::TestTransmitter.new
+    config = EasySsf::ReceiverConfig.from_hash(
+      {
+        "transmitter-issuer" => transmitter.issuer, "expected-audience" => EasySsf::Testing::AUDIENCE,
+        "delivery-method" => "poll", "transmitter-access-token" => EasySsf::Testing::ACCESS_TOKEN,
+        "poll" => { "endpoint-url" => transmitter.poll_url, "interval" => "50ms" }
+      }
+    )
+    handled = Queue.new
+    receiver = EasySsf::Receiver.new(config, handlers: [->(context) { handled << context.event_types }],
+                                             http_client: transmitter.client)
+    receiver.run do
+      transmitter.queue_set(transmitter.set("CaepCredentialChange", EasySsf::Subjects.email("alice@example.com")))
+
+      assert_equal [EasySsf::EventTypes::CAEP_CREDENTIAL_CHANGE], handled.pop
+      eventually(what: "the acknowledgement") { transmitter.acknowledged_sets.size == 1 }
+    end
+  end
+end
+```
+
+`transmitter.set(event_type, subject)` is a valid signed SET addressed to
+`EasySsf::Testing::AUDIENCE`; `set_claims` returns its claims to change before `sign_set(claims)`.
+`transmitter.set_available(false)` simulates an outage, `transmitter.expire_access_tokens` a
+rejected token, `transmitter.set_long_poll_hold(seconds)` a transmitter that holds long polls,
+`transmitter.access_token_for(sub, sid, issued_at)` is an access token of the identity provider.
+`transmitter.streams`, `acknowledged_sets`, `reported_errors`, `poll_requests` and
+`verification_requests` tell what the receiver did. `EasySsf::Testing.client_for(a, b)` routes to
+several transmitters (give each its own `host:`), and its block intercepts requests to answer or
+fail them. `EasySsf::Testing.generate_key(1024, "weak")` makes keys a receiver has to reject,
+`sign` and `sign_with` sign claims with any key and algorithm, `unsigned` makes an `alg: none`
+token. `EasySsf::Testing::ManualClock` is a `clock:` that a test moves by hand
+(`Receiver.new(config, clock: clock)`). `transmitter.rack` is the transmitter as a Rack
+application, for a test that wants a real port.
+
+A SET of your own is built with `EasySsf.new_set` and signed with `EasySsf::Signing`
+(`require "easyssf/core/signing"`), which the test transmitter uses too (`transmitter.signer`):
+
+```ruby
+require "openssl"
+require "easyssf/core/signing"
+
+issuer = "https://idp.example/realms/demo"
+subject = EasySsf::Subjects.complex_subject(user: EasySsf::Subjects.iss_sub(issuer, "alice"),
+                                            session: EasySsf::Subjects.opaque("session-1"))
+claims = EasySsf.new_set(issuer)
+                .audience("https://my-app.example")
+                .subject(subject)
+                .event("CaepSessionRevoked",
+                       EasySsf::Caep.new_payload.event_timestamp(Time.now).initiating_entity("admin").build)
+                .claims
+
+private_key = OpenSSL::PKey::RSA.generate(2048) # or an OpenSSL::PKey::EC on P-256, P-384 or P-521
+signer = EasySsf::Signing::Signer.new(private_key, key_id: "key-1", algorithm: "RS256")
+encoded_set = signer.sign(claims)               # typ secevent+jwt, kid key-1
+jwks = EasySsf::Signing.jwk_set(signer)         # the JWK Set to publish at the jwks_uri
+```
+
+## Examples
+
+[`examples/`](examples/README.md) holds the ports of the Spring Boot examples, each with a README of its
+own, against the Keycloak of [`examples/keycloak`](examples/keycloak) (Keycloak 26.8.3 with the
+`ssf-demo` realm of the other repositories, in Docker Compose):
+
+| Example | |
+|---|---|
+| [`examples/example-resource-server`](examples/example-resource-server) | A resource server that rejects the access tokens of revoked sessions. |
+| [`examples/example-oidc-client`](examples/example-oidc-client) | An OIDC web application that ends its local session when the session at the identity provider is revoked. |
+| [`examples/example-scim-provisioning`](examples/example-scim-provisioning) | A directory mirrored from SCIM Events. |
+
+## Compatibility with the other ports
+
+The receiver behaves like the Java, Go, .NET, Rust and Python libraries: the same configuration
+keys with the same defaults, the same verification rules and error codes, the same metric names,
+and the tests carry the names of the Python tests so that the suites can be compared. Where Ruby
+differs:
+
+- Threads instead of an event loop: every method blocks, there is no async API.
+- One flat `EasySsf` namespace; absent values are `nil`; durations are seconds; the HTTP client is
+  a `Faraday::Connection`; the web integration is Rack.
+
+What the Java and Python libraries have and this port does not:
+
+- **Ed25519 (`EdDSA`) keys.** RSA (`RS*`, `PS*`) and EC (`ES256`, `ES384`, `ES512`) keys are
+  supported. `OKP` keys in a JWK Set are skipped, a SET signed with `EdDSA` is rejected with
+  `invalid_key`, and `EdDSA` in `set-validation.accepted-algorithms` is a configuration error.
+- **Database stores.** The stores are in memory; the `JtiDedupStore`, `TokenRevocationStore` and
+  `PollAckStore` interfaces are implemented by the application
+  ([Sharing state between instances](#sharing-state-between-instances)). The `data.*` settings and
+  `dedup.retention` are read and validated but have no effect.
+- **A Rails engine or railtie.** Rails is served by the Rack integration, see [Rails](#rails).
+- **The conformance harness** that runs the OpenID conformance suite's SSF receiver test plans
+  against the receiver.
+
+## Not included
+
+- A transmitter: this is a receiver library. `EasySsf.new_set` and `EasySsf::Signing` make and
+  sign SETs for tests and small senders; the stream management and delivery of a transmitter are
+  not here.
+- An OpenTelemetry or Prometheus implementation of `Metrics`; it is a small interface, implement
+  it over your meter.
+
+## Build
+
+```sh
+bundle install
+bundle exec rake test       # everything, in-process, no network, no Docker
+bundle exec rubocop
+bundle exec rake build      # the gems into pkg/
+```
+
+See [AGENTS.md](AGENTS.md) for the layout, the porting rules and the conventions of the code.

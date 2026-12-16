@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>SSF example OIDC client</title></head>
+<body>
+<h1>Hello <%= h user.username %></h1>
+<table>
+<tr><td>Subject (sub)</td><td><code><%= h user.subject %></code></td></tr>
+<tr><td>Keycloak session (sid)</td><td><code><%= h user.sid %></code></td></tr>
+<tr><td>Local session</td><td><code><%= h session.id %></code></td></tr>
+</table>
+<p>Sign out in the <a href="<%= h account_console %>" target="_blank" rel="noopener">Keycloak account console</a>,
+or change the password there: Keycloak reports it with a security event and the local session is gone. This page
+checks its session every few seconds and whenever the tab becomes visible, and sends you to the login once the
+session has ended.</p>
+<p id="status">Session check: pending</p>
+<form method="post" action="/logout">
+<input type="hidden" name="_csrf" value="<%= h session.csrf %>">
+<button type="submit">Log out here (and in Keycloak)</button>
+</form>
+<script>
+(function () {
+    const status = document.getElementById("status");
+    let checks = 0;
+    function checkSession() {
+        // GET /auth/check answers 200 as long as the local session exists, 401 once it is gone.
+        // No call to Keycloak is needed: the receiver ends the local session on the event.
+        fetch("/auth/check", { headers: { "Accept": "application/json" }, cache: "no-store",
+                               credentials: "same-origin", redirect: "manual" })
+            .then(function (response) {
+                if (response.status !== 200) {
+                    status.textContent = "Session check: session ended, redirecting to the login";
+                    window.location.reload();
+                    return;
+                }
+                checks++;
+                status.textContent = "Session check " + checks + ": active at " + new Date().toLocaleTimeString();
+            })
+            .catch(function () {
+                status.textContent = "Session check: application not reachable";
+            });
+    }
+    document.addEventListener("visibilitychange", function () {
+        if (!document.hidden) {
+            checkSession();
+        }
+    });
+    setInterval(checkSession, 5000);
+    checkSession();
+})();
+</script>
+</body>
+</html>

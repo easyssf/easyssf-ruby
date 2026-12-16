@@ -1,0 +1,64 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+# Runs the example resource server until interrupted.
+#
+#   bundle exec bin/resource-server [--poll] [--listen [host]:port]
+
+ENV["BUNDLE_GEMFILE"] ||= File.expand_path("../Gemfile", __dir__)
+require "bundler/setup"
+require "logger"
+require "optparse"
+require "puma"
+require "puma/configuration"
+require "puma/launcher"
+
+$LOAD_PATH.unshift(File.expand_path("../lib", __dir__))
+require "resource_server"
+
+poll = false
+listen = ResourceServer::DEFAULT_LISTEN
+OptionParser.new do |options|
+  options.banner = "Usage: resource-server [--poll] [--listen [host]:port]\n" \
+                   "An OAuth2 resource server with an SSF receiver"
+  options.on("--poll", "the poll profile: register a POLL stream and poll for events") { poll = true }
+  options.on("--listen ADDRESS", "address to listen on (default #{listen})") { |address| listen = address }
+end.parse!
+
+host, _, port = listen.rpartition(":")
+host = "0.0.0.0" if host.empty? # every interface, as the Go example: Keycloak in Docker calls the push endpoint
+unless port.match?(/\A\d+\z/)
+  abort "resource-server: not an address to listen on: #{listen.inspect} (expected [host]:port)"
+end
+
+# the walk-through of the README reads the log of the receiver: the stream it registers, the SETs
+# it receives (DEBUG) and what they revoke (INFO)
+$stderr.sync = true
+EasySsf.logger = Logger.new($stderr, level: Logger::DEBUG, progname: "easyssf")
+
+receiver = ResourceServer.receiver(poll: poll)
+app = ResourceServer.app(receiver)
+
+# Puma in single mode: one process with a pool of threads and no forked workers. The receiver
+# registers its stream and polls on threads of its own, which do not survive a fork, and its
+# revocation store is in memory: a SET pushed to one worker would not revoke anything in another.
+puma = Puma::Configuration.new do |config|
+  config.app app
+  config.bind "tcp://#{host}:#{port}"
+  config.workers 0
+  config.threads 1, 8
+  config.environment "production"
+  config.log_requests false
+end
+
+ResourceServer.logger.info do
+  "The example resource server listens addr=#{listen} push=#{receiver.push_endpoint_path} poll=#{poll}"
+end
+# registers the stream (and polls) in the background; the transmitter need not be up yet
+receiver.start
+begin
+  Puma::Launcher.new(puma).run # returns on SIGINT, raises SignalException on SIGTERM
+ensure
+  receiver.close # stops the threads of the receiver and sends the acknowledgements a poller owes
+  ResourceServer.logger.info { "The example resource server stopped" }
+end

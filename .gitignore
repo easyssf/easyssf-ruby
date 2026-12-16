@@ -1,0 +1,17 @@
+# Ruby
+*.gem
+.bundle/
+vendor/bundle/
+pkg/
+coverage/
+.yardoc/
+doc/
+tmp/
+
+# IDE
+.idea/
+.vscode/
+
+# Local
+scratch/
+.DS_Store

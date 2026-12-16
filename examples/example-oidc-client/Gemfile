@@ -1,0 +1,20 @@
+# frozen_string_literal: true
+
+source "https://rubygems.org"
+
+# The gems of this repository, from their directories; an application of its own would take them
+# from rubygems.org.
+gem "easyssf-core", path: "../../easyssf-core"
+gem "easyssf-receiver", path: "../../easyssf-receiver"
+
+gem "faraday", "~> 2.12"
+gem "jwt", "~> 3.1"
+gem "puma", ">= 6.4"
+gem "sinatra", "~> 4.1"
+
+group :test do
+  gem "easyssf-test", path: "../../easyssf-test"
+  gem "minitest", ">= 5.25"
+  gem "rack-test", "~> 2.2"
+  gem "rake", "~> 13.2"
+end
