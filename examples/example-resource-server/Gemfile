@@ -6,7 +6,7 @@ source "https://rubygems.org"
 gem "easyssf-core", path: "../../easyssf-core"
 gem "easyssf-receiver", path: "../../easyssf-receiver"
 
-gem "puma", "~> 7.0"
+gem "puma", "~> 8.2"
 gem "sinatra", "~> 4.1"
 
 group :development, :test do
