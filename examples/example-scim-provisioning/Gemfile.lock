@@ -54,7 +54,7 @@ GEM
     prism (2.3.0-x86_64-darwin)
     prism (2.3.0-x86_64-linux-gnu)
     prism (2.3.0-x86_64-linux-musl)
-    puma (7.2.4)
+    puma (8.2.0)
       nio4r (~> 2.0)
     rack (3.2.9)
     rack-protection (4.2.2)
@@ -94,7 +94,7 @@ DEPENDENCIES
   easyssf-receiver!
   easyssf-test!
   minitest (>= 5.25)
-  puma (~> 7.0)
+  puma (~> 8.2)
   rack-test (~> 2.2)
   rake (~> 13.2)
   sinatra (~> 4.1)
@@ -124,7 +124,7 @@ CHECKSUMS
   prism (2.3.0-x86_64-darwin) sha256=0d4c420f30979e0f4596f154627b8b869df1e0a01676887059185c227463ab78
   prism (2.3.0-x86_64-linux-gnu) sha256=c8773b11d91c60c8dd93d5933fe964cea754b0450dfa968456fa559bb8653839
   prism (2.3.0-x86_64-linux-musl) sha256=e431e11aa598aef88563449db6f58bb60217634be1721f662af8d8a3e4d4261c
-  puma (7.2.4) sha256=abba6fb5d44354bb8dd904b34eb8f4071c23fffe3a9983dc49fd601a8e680ca3
+  puma (8.2.0) sha256=236da0618bbdfeca3e386cbe62ec186f712ec6f1227a8569a531392dcd9f8fde
   rack (3.2.9) sha256=8235c1d08f0c461bedcff4413bbeba888173e5b09e1332ae951c98f0ee460dcc
   rack-protection (4.2.2) sha256=0e75764dae462c4041544452ce568bb1f1ced556b791cd32ac479d0781065a99
   rack-session (2.1.2) sha256=595434f8c0c3473ae7d7ac56ecda6cc6dfd9d37c0b2b5255330aa1576967ffe8
