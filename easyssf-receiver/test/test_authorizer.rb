@@ -2,8 +2,8 @@
 
 require "test_helper"
 require "logger"
-require "easyssf/receiver"
-require "easyssf/testing"
+require "easy_ssf/receiver"
+require "easy_ssf/testing"
 
 # +receiver/authorizer_test.go+ of the Go port, +tests/test_authorizer.py+ of the Python port: the
 # authorizers and the retries of the calls to the transmitter.

@@ -1,7 +1,7 @@
 # frozen_string_literal: true
 
 require "test_helper"
-require "easyssf/receiver"
+require "easy_ssf/receiver"
 
 # InMemorySsfJtiDedupStoreTests of the Java library, receiver/dedup_test.go of the Go port,
 # tests/test_dedup.py of the Python port.

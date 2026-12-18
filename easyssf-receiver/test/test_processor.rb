@@ -1,8 +1,8 @@
 # frozen_string_literal: true
 
 require "test_helper"
-require "easyssf/receiver"
-require "easyssf/testing"
+require "easy_ssf/receiver"
+require "easy_ssf/testing"
 
 # +SsfSetProcessorTests+ of the Java library, +receiver/processor_test.go+ of the Go port,
 # +tests/test_processor.py+ of the Python port (the revocation handler and the configured

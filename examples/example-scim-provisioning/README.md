@@ -14,12 +14,12 @@ and without any other identity provider, because it brings a demo SCIM service p
 
 ## What it shows
 
-- [`lib/scim_provisioning/handler.rb`](lib/scim_provisioning/handler.rb): `ScimProvisioningHandler`,
+- [`lib/scim_provisioning/scim_provisioning_handler.rb`](lib/scim_provisioning/scim_provisioning_handler.rb): `ScimProvisioningHandler`,
   a subclass of `EasySsf::ScimHandler` with one method per operation (`on_create`, `on_patch`,
   `on_put`, `on_delete`, `on_activate`, `on_deactivate`, `on_feed_add`, `on_feed_remove`).
   `EasySsf.scim_handler(handler)` turns it into a handler of the receiver. It defines
   `on_scim_event` as well, to drop events that are not about `Users` before they are dispatched.
-- [`lib/scim_provisioning/directory.rb`](lib/scim_provisioning/directory.rb) and
+- [`lib/scim_provisioning/user_directory.rb`](lib/scim_provisioning/user_directory.rb) and
   [`user.rb`](lib/scim_provisioning/user.rb): the in-memory `UserDirectory` and the `User` it holds.
   A real application would have its user table here.
 - [`lib/scim_provisioning/config.rb`](lib/scim_provisioning/config.rb): `Config.receiver_config`,
@@ -27,9 +27,9 @@ and without any other identity provider, because it brings a demo SCIM service p
   itself, with the SCIM event types it asks for.
 - [`lib/scim_provisioning.rb`](lib/scim_provisioning.rb): `ScimProvisioning.build` assembles the
   receiver and the Rack application: `EasySsf::Rack.health_app(receiver)` at `/health` and the
-  Sinatra application of [`app.rb`](lib/scim_provisioning/app.rb) for the rest. There is no push
+  Sinatra application of [`api.rb`](lib/scim_provisioning/api.rb) for the rest. There is no push
   endpoint, the receiver polls.
-- [`lib/scim_provisioning/demo_provider.rb`](lib/scim_provisioning/demo_provider.rb):
+- [`lib/scim_provisioning/demo_scim_provider.rb`](lib/scim_provisioning/demo_scim_provider.rb):
   `DemoScimProvider`, the demo SCIM service provider. It sits on the
   `EasySsf::Testing::TestTransmitter` of `easyssf-test`, which signs its SETs and queues them for
   the receiver. See [below](#how-the-demo-provider-reaches-the-receiver).

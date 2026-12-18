@@ -1,7 +1,7 @@
 # frozen_string_literal: true
 
 require "test_helper"
-require "easyssf/testing"
+require "easy_ssf/testing"
 
 class TestTransmitterTest < Minitest::Test
   T = EasySsf::Testing

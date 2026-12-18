@@ -1,0 +1,39 @@
+# frozen_string_literal: true
+
+# What the receiver records about its work: the Metrics protocol under the Java names, the
+# outcomes of a received SET, and NoopMetrics that records nothing.
+module EasySsf
+  # Records what the receiver does, under the Java names: <tt>easyssf.receiver.sets</tt> (a
+  # counter of received SETs by transmitter, delivery and outcome),
+  # <tt>easyssf.receiver.events</tt> (a counter of handled events by transmitter, event type and
+  # delivery), <tt>easyssf.receiver.poll</tt> (a histogram of the duration of poll requests by
+  # transmitter and outcome) and <tt>easyssf.receiver.poll.pending-acks</tt> (a gauge of the
+  # acknowledgements a poller owes).
+  #
+  # Implement it over OpenTelemetry or Prometheus, subclassing NoopMetrics for the methods you do
+  # not record. The methods only record, they never wait, and are called from several threads.
+  module Metrics
+    # Counts a received SET by transmitter (+nil+ if unknown), delivery (a DeliveryMethod) and
+    # SetOutcome.
+    def set_received(transmitter, delivery, outcome)
+      raise NotImplementedError, "#{self.class.name} does not implement set_received"
+    end
+
+    # Counts a handled event by transmitter, event type URI and delivery (a DeliveryMethod).
+    def event_handled(transmitter, event_type, delivery)
+      raise NotImplementedError, "#{self.class.name} does not implement event_handled"
+    end
+
+    # Records a poll request to the transmitter, its duration in seconds and whether the
+    # transmitter answered it.
+    def poll_completed(transmitter, duration, success)
+      raise NotImplementedError, "#{self.class.name} does not implement poll_completed"
+    end
+
+    # Records the number of acknowledgements and error reports a poller owes its transmitter, for
+    # a gauge.
+    def pending_acks_changed(transmitter, pending_acks)
+      raise NotImplementedError, "#{self.class.name} does not implement pending_acks_changed"
+    end
+  end
+end

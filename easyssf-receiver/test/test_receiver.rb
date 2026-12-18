@@ -2,8 +2,8 @@
 
 require "test_helper"
 require "logger"
-require "easyssf/receiver"
-require "easyssf/testing"
+require "easy_ssf/receiver"
+require "easy_ssf/testing"
 
 # The configured receiver: +SsfReceiverOptionsValidator+, +SsfTransmitterFactory+ and the hosting
 # integration tests of the .NET port, +receiver/receiver_test.go+ of the Go port,

@@ -7,9 +7,9 @@ require "rack"
 require "rack/builder"
 require "rack/lint"
 require "rack/mock_request"
-require "easyssf/receiver"
-require "easyssf/receiver/rack"
-require "easyssf/testing"
+require "easy_ssf/receiver"
+require "easy_ssf/rack"
+require "easy_ssf/testing"
 
 # Not in the Python suite: the two documented ways to use the receiver, from a configuration as a
 # parsed YAML file holds it to the handler of the application, against the +TestTransmitter+.

@@ -1,7 +1,7 @@
 # frozen_string_literal: true
 
 require "test_helper"
-require "easyssf/receiver"
+require "easy_ssf/receiver"
 require "json"
 
 # The port of Python's tests/test_config.py. from_mapping is from_hash and to_mapping is to_h here,

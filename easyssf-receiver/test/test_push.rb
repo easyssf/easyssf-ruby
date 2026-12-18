@@ -5,9 +5,9 @@ require "stringio"
 require "rack"
 require "rack/lint"
 require "rack/mock_request"
-require "easyssf/receiver"
-require "easyssf/receiver/rack"
-require "easyssf/testing"
+require "easy_ssf/receiver"
+require "easy_ssf/rack"
+require "easy_ssf/testing"
 
 # +SsfPushHandlerTests+ of the Java library, +receiver/push_test.go+ of the Go port,
 # +tests/test_push.py+ of the Python port; the tests of its ASGI and WSGI applications are the

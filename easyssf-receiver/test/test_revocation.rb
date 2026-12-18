@@ -3,9 +3,9 @@
 require "test_helper"
 require "logger"
 require "stringio"
-require "easyssf/receiver"
-require "easyssf/receiver/rack"
-require "easyssf/testing"
+require "easy_ssf/receiver"
+require "easy_ssf/rack"
+require "easy_ssf/testing"
 
 # SsfTokenRevocationTests of the Java library: tests/test_revocation.py of the Python port, the
 # revocation tests of receiver/processor_test.go of the Go port and tests/token_revocation.rs of

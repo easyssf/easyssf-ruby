@@ -7,7 +7,7 @@ require "logger"
 require "uri"
 require "rack/test"
 require "rack/lint"
-require "easyssf/testing"
+require "easy_ssf/testing"
 require "oidc_client"
 
 # What the tests share: the application against the in-process +TestTransmitter+ of

@@ -17,7 +17,7 @@ a security event is a block. This `config.ru` is a complete receiver, `bundle ex
 
 ```ruby
 # config.ru
-require "easyssf/receiver/rack"
+require "easy_ssf/rack"
 
 session_revoked = lambda do |event|
   subject = event.subject
@@ -52,11 +52,14 @@ One Bundler workspace, one `EasySsf` module:
 
 | Gem | Require | Holds |
 |---|---|---|
-| `easyssf-core` | `easyssf/core` | The vocabulary: SETs (`EasySsf::EventToken`, the `EasySsf.new_set` builder), subjects (`EasySsf::Subject`, the constructors in `EasySsf::Subjects`), delivery methods, stream configuration, transmitter metadata; `EasySsf::EventTypes` the event type URIs with aliases; `EasySsf::Caep`, `Risc`, `Scim` the typed events. No dependencies. `require "easyssf/core/signing"` adds `EasySsf::Signing`, which signs SETs and needs the jwt gem |
-| `easyssf-receiver` | `easyssf/receiver` | The receiver: verification, de-duplication with a lease, push and poll, stream management, typed handlers, token revocation, session termination, metrics; `EasySsf::ReceiverConfig` and `EasySsf::Receiver`, which assembles a receiver from it. `require "easyssf/receiver/rack"` adds `EasySsf::Rack`: the push endpoint and the health as Rack applications, `RevocationMiddleware`, `revocation_guard`, `start`. Depends on jwt and faraday |
-| `easyssf-test` | `easyssf/testing` | `EasySsf::Testing::TestTransmitter`: signs SETs, serves metadata and the JWK Set, issues tokens, emulates stream management and the poll endpoint, in-process through the `Faraday::Connection` it hands out, no socket involved; `eventually`, `during`, `ManualClock` and signing helpers |
+| `easyssf-core` | `easy_ssf` | The vocabulary: SETs (`EasySsf::EventToken`, the `EasySsf.new_set` builder), subjects (`EasySsf::Subject`, the constructors in `EasySsf::Subjects`), delivery methods, stream configuration, transmitter metadata; `EasySsf::EventTypes` the event type URIs with aliases; `EasySsf::Caep`, `Risc`, `Scim` the typed events. No dependencies. `require "easy_ssf/signing"` adds `EasySsf::Signing`, which signs SETs and needs the jwt gem |
+| `easyssf-receiver` | `easy_ssf/receiver` | The receiver: verification, de-duplication with a lease, push and poll, stream management, typed handlers, token revocation, session termination, metrics; `EasySsf::ReceiverConfig` and `EasySsf::Receiver`, which assembles a receiver from it. `require "easy_ssf/rack"` adds `EasySsf::Rack`: the push endpoint and the health as Rack applications, `RevocationMiddleware`, `revocation_guard`, `start`. Depends on jwt and faraday |
+| `easyssf-test` | `easy_ssf/testing` | `EasySsf::Testing::TestTransmitter`: signs SETs, serves metadata and the JWK Set, issues tokens, emulates stream management and the poll endpoint, in-process through the `Faraday::Connection` it hands out, no socket involved; `eventually`, `during`, `ManualClock` and signing helpers |
 
-Everything public is a constant or a module function of `EasySsf`. Absent values are `nil`, never
+Everything public is a constant or a module function of `EasySsf`. The files follow the Zeitwerk
+naming convention, one class or module per file named after it: `EasySsf::JwtVerifier` is
+`easy_ssf/jwt_verifier.rb`, `EasySsf::Caep::Event` is `easy_ssf/caep/event.rb`. They are loaded
+with plain `require`, the gems do not depend on Zeitwerk. Absent values are `nil`, never
 `""`; durations are numbers of seconds; times are `Time` in UTC; raw claims are Hashes with String
 keys, as `JSON.parse` returns them.
 
@@ -113,12 +116,16 @@ keys, as `JSON.parse` returns them.
 
 ```ruby
 # Gemfile
-gem "easyssf-receiver"
+gem "easyssf-receiver", require: "easy_ssf/receiver"
 
 group :test do
-  gem "easyssf-test"
+  gem "easyssf-test", require: "easy_ssf/testing"
 end
 ```
+
+The gems are named after the other easyssf libraries and their files after the `EasySsf` module
+(`require "easy_ssf/receiver"`), so name the file where Bundler requires the gems for you
+(`Bundler.require`, as Rails does).
 
 The configuration keys are those of the Spring Boot starter and the .NET options, in kebab-case
 (snake_case is accepted too, Symbols as well as Strings), under `easyssf.receiver`;
@@ -140,8 +147,8 @@ easyssf:
 
 ```ruby
 require "yaml"
-require "easyssf/receiver"
-require "easyssf/receiver/rack"
+require "easy_ssf/receiver"
+require "easy_ssf/rack"
 
 settings = YAML.safe_load_file("config.yaml").dig("easyssf", "receiver")
 config = EasySsf::ReceiverConfig.from_hash(settings)
@@ -484,7 +491,7 @@ Transmitters following earlier SSF drafts put the subject into the event instead
 
 ## Rack
 
-`require "easyssf/receiver/rack"` adds `EasySsf::Rack`. It speaks the Rack protocol without
+`require "easy_ssf/rack"` adds `EasySsf::Rack`. It speaks the Rack protocol without
 requiring the rack gem; the header names of its responses are lowercase, as Rack 3 requires.
 
 | | |
@@ -502,7 +509,7 @@ the push route belongs outside the authentication of the application, and outsid
 ```ruby
 # config.ru
 require "yaml"
-require "easyssf/receiver/rack"
+require "easy_ssf/rack"
 
 config = EasySsf::ReceiverConfig.from_hash(YAML.safe_load_file("config.yaml").dig("easyssf", "receiver"))
 receiver = EasySsf::Rack.start(EasySsf::Receiver.new(config, handlers: [->(context) { puts context.event_types }]))
@@ -549,7 +556,7 @@ master):
 
 ```ruby
 # config/initializers/easyssf.rb
-require "easyssf/receiver/rack"
+require "easy_ssf/rack"
 
 EasySsf.logger = Rails.logger
 
@@ -630,7 +637,7 @@ end
 
 ```ruby
 require "sinatra/base"
-require "easyssf/receiver/rack"
+require "easy_ssf/rack"
 
 class Api < Sinatra::Base
   RECEIVER = EasySsf::Rack.start(EasySsf::Receiver.new(SSF_CONFIG))
@@ -1006,7 +1013,7 @@ failed or the stream registration failed. `EasySsf::Rack.health_app` answers `50
 
 ## Testing your receiver
 
-`EasySsf::Testing::TestTransmitter` (gem `easyssf-test`, `require "easyssf/testing"`) signs SETs,
+`EasySsf::Testing::TestTransmitter` (gem `easyssf-test`, `require "easy_ssf/testing"`) signs SETs,
 serves its metadata and JWK Set, hands out access tokens and emulates the stream management and
 poll endpoints, all in-process through the `Faraday::Connection` it hands out: give it to the
 receiver as its HTTP client, no socket is involved and the connection refuses every other host.
@@ -1014,8 +1021,8 @@ receiver as its HTTP client, no socket is involved and the connection refuses ev
 ```ruby
 require "minitest/autorun"
 require "rack/mock_request"
-require "easyssf/receiver/rack"
-require "easyssf/testing"
+require "easy_ssf/rack"
+require "easy_ssf/testing"
 
 class SessionRevokedTest < Minitest::Test
   include EasySsf::Testing::Waiting # eventually, during
@@ -1072,11 +1079,11 @@ token. `EasySsf::Testing::ManualClock` is a `clock:` that a test moves by hand
 application, for a test that wants a real port.
 
 A SET of your own is built with `EasySsf.new_set` and signed with `EasySsf::Signing`
-(`require "easyssf/core/signing"`), which the test transmitter uses too (`transmitter.signer`):
+(`require "easy_ssf/signing"`), which the test transmitter uses too (`transmitter.signer`):
 
 ```ruby
 require "openssl"
-require "easyssf/core/signing"
+require "easy_ssf/signing"
 
 issuer = "https://idp.example/realms/demo"
 subject = EasySsf::Subjects.complex_subject(user: EasySsf::Subjects.iss_sub(issuer, "alice"),

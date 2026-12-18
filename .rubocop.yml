@@ -38,7 +38,7 @@ Naming/PredicatePrefix:
   Enabled: false
 
 Style/Documentation:
-  # the EasySsf module is reopened by every file and documented in core.rb and receiver.rb
+  # the EasySsf module is reopened by every file and documented in easy_ssf.rb and easy_ssf/receiver.rb
   AllowedConstants: ["EasySsf", "ClassMethods"]
   Exclude:
     - "**/test/**/*"

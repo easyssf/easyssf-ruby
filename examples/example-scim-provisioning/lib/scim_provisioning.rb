@@ -1,16 +1,17 @@
 # frozen_string_literal: true
 
-require "easyssf/receiver"
-require "easyssf/receiver/rack"
-require "easyssf/testing"
+require "easy_ssf/receiver"
+require "easy_ssf/rack"
+require "easy_ssf/testing"
 require "rack"
 
 require_relative "scim_provisioning/config"
 require_relative "scim_provisioning/user"
-require_relative "scim_provisioning/directory"
-require_relative "scim_provisioning/handler"
-require_relative "scim_provisioning/demo_provider"
-require_relative "scim_provisioning/app"
+require_relative "scim_provisioning/user_directory"
+require_relative "scim_provisioning/scim_provisioning_handler"
+require_relative "scim_provisioning/demo_scim_provider"
+require_relative "scim_provisioning/api"
+require_relative "scim_provisioning/application"
 
 # Mirrors the users of a SCIM service provider into a local directory from the SCIM Events (RFC
 # 9967) the provider transmits over SSF: the Ruby port of the Spring Boot
@@ -25,11 +26,6 @@ require_relative "scim_provisioning/app"
 # service provider, the receiver configuration (Config.receiver_config) is all that changes; the
 # handler and the directory stay as they are.
 module ScimProvisioning
-  # The assembled application: +rack+ is the Rack application (the health and the Api),
-  # +receiver+ the EasySsf::Receiver, +directory+ the UserDirectory the events are mirrored into
-  # and +demo+ the DemoScimProvider, +nil+ without the demo.
-  Application = Data.define(:rack, :receiver, :directory, :demo)
-
   # Assembles the application against +transmitter+ (an EasySsf::Testing::TestTransmitter);
   # nothing is started. +config+ is the EasySsf::ReceiverConfig, Config.receiver_config for the
   # transmitter if +nil+; +demo+ adds the demo SCIM service provider; +logger+ is where

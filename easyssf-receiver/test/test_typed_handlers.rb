@@ -1,8 +1,8 @@
 # frozen_string_literal: true
 
 require "test_helper"
-require "easyssf/receiver"
-require "easyssf/testing"
+require "easy_ssf/receiver"
+require "easy_ssf/testing"
 
 # SsfCaepEventHandlerTests, SsfRiscEventHandlerTests and SsfScimEventHandlerTests of the Java
 # library: tests/test_typed_handlers.py of the Python port, receiver/typed_handlers_test.go of

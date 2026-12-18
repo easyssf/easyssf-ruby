@@ -1,0 +1,110 @@
+# frozen_string_literal: true
+
+module EasySsf
+  # A JtiDedupStore that remembers a bounded number of SETs in memory, evicting the oldest first.
+  # Its content is lost on restart and not shared between instances, so the in-progress state
+  # only matters when the same SET arrives twice while a handler of this instance still runs.
+  #
+  # Safe for concurrent use: a Mutex guards the entries, every method is atomic.
+  class InMemoryJtiDedupStore
+    include JtiDedupStore
+
+    # An entry: +:in_progress+ or +:processed+, since when (a Time), and the token of the claim.
+    Known = Struct.new(:state, :since, :token) do
+      def holds?(claim)
+        state == :in_progress && token == claim.token
+      end
+    end
+    private_constant :Known
+
+    # +capacity+ is how many SETs to remember, at least one; +lease+ how long a claim is held in
+    # seconds, DEFAULT_DEDUP_LEASE if +nil+ or not positive, longer than the longest handler;
+    # +clock+ the clock that measures the age of a claim, SYSTEM_CLOCK by default.
+    def initialize(capacity, lease: nil, clock: nil)
+      @capacity = [1, capacity].max
+      @lease = lease.nil? || lease <= 0 ? DEFAULT_DEDUP_LEASE : lease
+      @clock = clock.nil? ? SYSTEM_CLOCK : clock
+      @lock = Mutex.new
+      @entries = {} # oldest first
+      @next_token = 0
+    end
+
+    # The number of SETs remembered.
+    def size
+      @lock.synchronize { @entries.size }
+    end
+    alias length size
+
+    # Grants the claim unless the SET was processed or is in progress within the lease; an
+    # abandoned claim is taken over, with a token of its own.
+    def claim(token)
+      key = token.idempotency_key
+      @lock.synchronize do
+        existing = @entries[key]
+        next grant(key) if existing.nil?
+        next JtiClaim.new(state: JtiClaimState::PROCESSED) if existing.state == :processed
+        # abandoned: taken over, with a token of its own
+        next grant(key) if existing.since + @lease <= @clock.call
+
+        JtiClaim.new(state: JtiClaimState::IN_PROGRESS)
+      end
+    end
+
+    # Records the success of the claim unless it was taken over; an evicted claim is recorded
+    # anyway.
+    def processed(token, claim)
+      key = token.idempotency_key
+      @lock.synchronize do
+        existing = @entries[key]
+        # the claim may have been evicted meanwhile: record the success anyway
+        next false unless existing.nil? || existing.holds?(claim)
+
+        put(key, :processed, claim.token)
+        true
+      end
+    end
+
+    # Forgets the SET if the claim still holds it.
+    def forget(token, claim)
+      key = token.idempotency_key
+      @lock.synchronize do
+        existing = @entries[key]
+        @entries.delete(key) if !existing.nil? && existing.holds?(claim)
+      end
+      nil
+    end
+
+    # Starts the age of the claim over, keeping its token; +nil+ if it was taken over.
+    def renew(token, claim)
+      key = token.idempotency_key
+      @lock.synchronize do
+        existing = @entries[key]
+        next nil if !existing.nil? && !existing.holds?(claim)
+
+        # an evicted claim is restored, as processed records it as well
+        put(key, :in_progress, claim.token)
+        claim
+      end
+    end
+
+    def inspect
+      "#<#{self.class.name} capacity=#{@capacity} lease=#{@lease} size=#{size}>"
+    end
+
+    private
+
+    # Called with the lock held.
+    def put(key, state, token)
+      @entries.delete(key)
+      @entries[key] = Known.new(state, @clock.call, token)
+      @entries.shift while @entries.size > @capacity
+    end
+
+    # Called with the lock held.
+    def grant(key)
+      @next_token += 1
+      put(key, :in_progress, @next_token)
+      JtiClaim.new(state: JtiClaimState::GRANTED, token: @next_token)
+    end
+  end
+end

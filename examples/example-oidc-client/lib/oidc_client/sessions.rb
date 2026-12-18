@@ -1,43 +1,6 @@
 # frozen_string_literal: true
 
-require "securerandom"
-
 module OidcClient
-  # One local session.
-  class Session
-    # The id in the cookie.
-    attr_reader :id
-    # The token the logout form has to carry.
-    attr_reader :csrf
-    # The logged-in user (a LoggedInUser), +nil+ before the login.
-    attr_reader :user
-    # When the login completed (a Time), for the revocation check; +nil+ before the login.
-    attr_reader :logged_in_at
-    # The LoginState while a login is in progress, +nil+ otherwise.
-    attr_accessor :login
-
-    # A session without a user, with a random id and CSRF token.
-    def initialize
-      @id = SecureRandom.hex(16)
-      @csrf = SecureRandom.hex(16)
-      @user = nil
-      @logged_in_at = nil
-      @login = nil
-    end
-
-    # Records the login under a fresh id; called by Sessions#log_in.
-    def log_in(user, at)
-      @id = SecureRandom.hex(16)
-      @user = user
-      @logged_in_at = at
-      @login = nil
-    end
-
-    def inspect
-      "#<#{self.class.name} user=#{@user&.username.inspect} sid=#{@user&.sid.inspect}>"
-    end
-  end
-
   # The local sessions of the application, in memory, keyed by the id in the session cookie:
   # what the session store of a framework would be (a table, Redis). An application keeps
   # whatever it keeps per session; this one keeps the logged-in user with the claims of the ID
@@ -113,35 +76,6 @@ module OidcClient
 
     def inspect
       "#<#{self.class.name} size=#{size}>"
-    end
-  end
-
-  # A Rack middleware that ends a session whose user or Keycloak session an event revoked after
-  # the login, on its next request: the request goes on without a session, to the login. For a
-  # session store the receiver cannot reach otherwise, one that cannot be searched by user, say.
-  # Both the terminator and this check are in place here, to show both; one suffices.
-  class RevocationCheck
-    # +app+ is the application behind the check, +sessions+ the Sessions and +store+ the
-    # EasySsf::TokenRevocationStore of the receiver (EasySsf::Receiver#token_revocation_store).
-    def initialize(app, sessions:, store:)
-      @app = app
-      @sessions = sessions
-      @store = store
-    end
-
-    # Ends the session of the request if it was revoked, then calls the application. A store
-    # that fails raises: a revoked session must not pass because the store cannot answer.
-    def call(env)
-      session = @sessions.find(Rack::Request.new(env).cookies[Sessions::COOKIE])
-      user = session&.user
-      unless user.nil?
-        # a session is checked like an access token: by issuer, subject, session and the time it
-        # was established
-        claims = EasySsf::TokenClaims.new(issuer: user.issuer, subject: user.subject, session_id: user.sid,
-                                          issued_at: session.logged_in_at)
-        @sessions.delete(session) if EasySsf.revoked?(@store, claims)
-      end
-      @app.call(env)
     end
   end
 end

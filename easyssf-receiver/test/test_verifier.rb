@@ -1,8 +1,8 @@
 # frozen_string_literal: true
 
 require "test_helper"
-require "easyssf/receiver"
-require "easyssf/testing"
+require "easy_ssf/receiver"
+require "easy_ssf/testing"
 
 # +NimbusSsfSetVerifierTests+ of the Java library, +receiver/set_test.go+ of the Go port,
 # +tests/test_verifier.py+ of the Python port.

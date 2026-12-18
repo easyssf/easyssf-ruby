@@ -1,8 +1,8 @@
 # frozen_string_literal: true
 
 require "test_helper"
-require "easyssf/receiver"
-require "easyssf/testing"
+require "easy_ssf/receiver"
+require "easy_ssf/testing"
 
 # The JWK Set sources: the JWKS parts of +receiver/set_test.go+ and +authorizer_test.go+ of the Go
 # port, +tests/test_jwks.py+ of the Python port.

@@ -1,7 +1,7 @@
 # frozen_string_literal: true
 
 require "test_helper"
-require "easyssf/receiver"
+require "easy_ssf/receiver"
 
 # The event context, the handlers and the errors: tests/test_event.py of the Python port,
 # receiver/event.go and errors.go of the Go port.

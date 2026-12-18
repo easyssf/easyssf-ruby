@@ -18,5 +18,5 @@ Gem::Specification.new do |spec|
   spec.files = Dir["lib/**/*.rb", "README.md"]
   spec.require_paths = ["lib"]
 
-  # no runtime dependencies: easyssf/core/signing needs the jwt gem and says so when it is missing
+  # no runtime dependencies: easy_ssf/signing needs the jwt gem and says so when it is missing
 end

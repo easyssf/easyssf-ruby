@@ -9,27 +9,6 @@ require "securerandom"
 require "uri"
 
 module OidcClient
-  # What the application keeps of the ID token: +issuer+ (+iss+), +subject+ (+sub+), +sid+ (the
-  # Keycloak session), +username+ (+preferred_username+), +email+, the +id_token+ itself for the
-  # logout, and its +claims+ (a Hash with String keys), which EasySsf.subject_matches? compares
-  # the subject of an event with.
-  LoggedInUser = Data.define(:issuer, :subject, :sid, :username, :email, :id_token, :claims) do
-    # Without the ID token.
-    def inspect
-      "#<#{self.class.name} username=#{username.inspect} subject=#{subject.inspect} sid=#{sid.inspect}>"
-    end
-  end
-
-  # What a login in progress remembers between the redirect to the provider and the callback:
-  # the +state+ of the authorization request, the +nonce+ the ID token has to carry and the PKCE
-  # +verifier+.
-  LoginState = Data.define(:state, :nonce, :verifier) do
-    # Without the values, which are secrets of the login.
-    def inspect
-      "#<#{self.class.name}>"
-    end
-  end
-
   # The login with OpenID Connect, by hand: discovery, the authorization code flow with PKCE, the
   # ID token verified with the jwt gem against the JWK Set of the provider, and the RP-initiated
   # logout. What Spring Security does for the Java example. Not a general OIDC client: enough

@@ -8,9 +8,9 @@ require "rack"
 require "rack/builder"
 require "rack/lint"
 require "rack/mock_request"
-require "easyssf/receiver"
-require "easyssf/receiver/rack"
-require "easyssf/testing"
+require "easy_ssf/receiver"
+require "easy_ssf/rack"
+require "easy_ssf/testing"
 
 # The configured receiver on Rack: its push endpoint end to end against the test transmitter, the
 # revocation guard and middleware, the lifecycle and the health application. The port of

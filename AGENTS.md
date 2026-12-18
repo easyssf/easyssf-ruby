@@ -26,9 +26,9 @@ module. Gems, in dependency order:
 
 | Gem | Require | Holds | Port of | Depends on |
 |---|---|---|---|---|
-| `easyssf-core` | `easyssf/core` | The vocabulary: `EasySsf::Claims`, SETs (`EventToken`, `SetBuilder`), subjects, `DeliveryMethod`, `StreamConfiguration`, `TransmitterMetadata`, `EventTypes` with aliases, the typed events `EasySsf::Caep`, `Risc`, `Scim`; `easyssf/core/signing` (`EasySsf::Signing`) signs SETs and needs the jwt gem | Python `easyssf-core` | stdlib |
-| `easyssf-receiver` | `easyssf/receiver` | The receiver: verification, de-duplication, push and poll, stream management, typed handlers, revocation, session termination, metrics, `ReceiverConfig`, `Transmitter`, `Receiver`; `easyssf/receiver/rack` mounts the push endpoint and the revocation middleware on any Rack framework | Python `easyssf-receiver` (`asgi` and `wsgi` become `rack`) | core, jwt, faraday |
-| `easyssf-test` | `easyssf/testing` | `EasySsf::Testing::TestTransmitter`: signs SETs, serves metadata and JWK Set, issues tokens, emulates stream management and the poll endpoint, in-process through a Faraday adapter; `eventually`, `during`, `ManualClock`, signing helpers | Python `easyssf-test` | core, jwt, faraday |
+| `easyssf-core` | `easy_ssf` | The vocabulary: `EasySsf::Claims`, SETs (`EventToken`, `SetBuilder`), subjects, `DeliveryMethod`, `StreamConfiguration`, `TransmitterMetadata`, `EventTypes` with aliases, the typed events `EasySsf::Caep`, `Risc`, `Scim`; `easy_ssf/signing` (`EasySsf::Signing`) signs SETs and needs the jwt gem | Python `easyssf-core` | stdlib |
+| `easyssf-receiver` | `easy_ssf/receiver` | The receiver: verification, de-duplication, push and poll, stream management, typed handlers, revocation, session termination, metrics, `ReceiverConfig`, `Transmitter`, `Receiver`; `easy_ssf/rack` mounts the push endpoint and the revocation middleware on any Rack framework | Python `easyssf-receiver` (`asgi` and `wsgi` become `rack`) | core, jwt, faraday |
+| `easyssf-test` | `easy_ssf/testing` | `EasySsf::Testing::TestTransmitter`: signs SETs, serves metadata and JWK Set, issues tokens, emulates stream management and the poll endpoint, in-process through a Faraday adapter; `eventually`, `during`, `ManualClock`, signing helpers | Python `easyssf-test` | core, jwt, faraday |
 
 `examples/` holds three applications on Sinatra and Puma, each with a Gemfile of its own that
 takes the gems from their directories, and `examples/keycloak`, the compose setup with the
@@ -36,7 +36,7 @@ takes the gems from their directories, and `examples/keycloak`, the compose setu
 example), `example-oidc-client` and `example-scim-provisioning` (ports of the Go and Java ones).
 Their tests run in-process against `TestTransmitter` (`cd examples/<name> && bundle exec rake test`).
 
-Not ported yet: a Rails integration (a railtie; `easyssf/receiver/rack` covers what
+Not ported yet: a Rails integration (a railtie; `easy_ssf/rack` covers what
 `easyssf-receiver-fastapi` does), the SQL stores, the conformance harness, Ed25519 keys.
 
 ## Build and test
@@ -73,10 +73,31 @@ bundle exec rake build                        # the gems into pkg/
 
 ## Porting from Python
 
-- The Python distribution maps to the gem, the module to the file: `easyssf/receiver/verifier.py`
-  is `easyssf-receiver/lib/easyssf/receiver/verifier.rb`, `tests/test_verifier.py` is
-  `test/test_verifier.rb`. `easyssf/receiver.rb` requires the files in dependency order with
-  `require_relative`; a new file is added there. Split a file that would exceed about 800 lines.
+- The Python distribution maps to the gem and the test module to the test file
+  (`tests/test_verifier.py` is `test/test_verifier.rb`), but a Python module does not map to one
+  file: **the files follow the Zeitwerk naming convention**, see below. What `verifier.py` holds
+  is in `verifier.rb`, `verifier_options.rb`, `jwt_verifier.rb` and `issuer_routing_verifier.rb`.
+- **One class or module per file, the path is the constant path.** The directory is `easy_ssf`
+  after the `EasySsf` module: `EasySsf::JwtVerifier` is `easyssf-receiver/lib/easy_ssf/jwt_verifier.rb`,
+  `EasySsf::OAuth2Config` is `o_auth2_config.rb`, `EasySsf::Caep::Event` is `easy_ssf/caep/event.rb`,
+  `EasySsf::Internal::ConfigSection` is `easy_ssf/internal/config_section.rb`; `Data.define` and
+  `Struct.new` constants count as classes. A constant nested in a class, or in a module
+  that has no directory (`Poller::Run`, `Claims::ParseError`), stays in the file of its parent. The gems do not depend on Zeitwerk: the
+  entry point of each gem requires its files in dependency order with `require_relative`, and a
+  new file is added there. The entry points are files of the convention too: `easy_ssf.rb` (the
+  core and the `EasySsf` module), `easy_ssf/signing.rb`, `easy_ssf/receiver.rb` (also the
+  `Receiver` class), `easy_ssf/rack.rb` and `easy_ssf/testing.rb`. `test/test_layout.rb` of every
+  gem fails for a file that does not define the constant its path names and for a class or
+  module that is not in its file. No file name may exist in two gems.
+- What is not a class or module has no file of its own: a scalar constant of `EasySsf`
+  (`EasySsf::MAX_SET_SIZE`), a module function (`EasySsf.for_event`) and the helpers of
+  `EasySsf::Internal` live in the file of the class or module they belong to (`MAX_SET_SIZE` in
+  `verifier.rb`, `for_event` in `handler.rb`, `EasySsf.exchange` in `http_response.rb`), reopening
+  `module Internal` or `class << self` there. `EasySsf.logger` and `SYSTEM_CLOCK` belong to the
+  module itself and are in `easy_ssf/receiver.rb`. The examples own their module, so its
+  constants and functions are in the namespace file (`lib/resource_server.rb`).
+- A file lists the standard library and gems it uses (`require "json"`), not its siblings.
+  Split a class that would exceed about 800 lines.
 - Port a module with its tests, the negative tests (the SET that must be rejected) before the
   positive ones, and keep the test names: `test_rejects_set_signed_with_unknown_key` stays as it
   is, so that the six suites can be compared. Every Python test has its Ruby test unless it tests
@@ -115,10 +136,9 @@ bundle exec rake build                        # the gems into pkg/
   on top. Where Go sorts member names, keep the order received unless the Go code says why it sorts.
 - **Lenient factories return `nil`** (`EventToken.from_claims`, `SubjectIdentifier.from_claims`),
   no exceptions in library code for input that does not fit. Errors are classes under
-  `EasySsf::Error` in `receiver/errors.rb`: `RejectedError(code, description)` carries the RFC 8935
+  `EasySsf::Error` (`error.rb`), each in its file: `RejectedError(code, description)` carries the RFC 8935
   code, `TransmitterUnavailableError` is temporary, `InProgressError`, `HandlingError`,
-  `StoreError`, `ConfigurationError(failures)`, and `StreamError`, `IssuerMismatchError` in
-  `receiver/stream.rb`; callers rescue
+  `StoreError`, `ConfigurationError(failures)`, `StreamError` and `IssuerMismatchError`; callers rescue
   classes, never match messages. A wrong argument of the programmer is an `ArgumentError`
   (Python's `ValueError`/`TypeError`). Never `rescue Exception`; `rescue StandardError` where
   Python catches `Exception`.
@@ -148,7 +168,7 @@ bundle exec rake build                        # the gems into pkg/
   `respond_to?`. Where Python accepts a callable or an object (`as_handler`), accept anything that
   responds to `call` as well as the object.
 - **Options are keyword-initialized value objects.** Python's frozen dataclasses are `Data.define`
-  with defaults in `initialize` (see `StreamStatus` in `core/stream.rb`); mutable dataclasses
+  with defaults in `initialize` (see `StreamStatus` in `stream_status.rb`); mutable dataclasses
   (`Transmitter`, the `ReceiverConfig` tree) are plain classes with `attr_accessor` and a keyword
   `initialize`. `Receiver.new(config, handlers:, http_client:, clock:, metrics:, dedup_store:, ...)`
   takes its parts as keyword arguments. `ReceiverConfig.from_hash` reads kebab-case (and
@@ -161,7 +181,7 @@ bundle exec rake build                        # the gems into pkg/
 - **The HTTP client is a `Faraday::Connection`** (`http_client:`), the counterpart of
   `httpx.AsyncClient`; the default is `Faraday.new` with the default adapter and no middleware.
   Calls to the transmitter go through `EasySsf.exchange` / `EasySsf.send_request` in
-  `receiver/transmitter.rb` (Python's `exchange`/`send`; `send` is taken in Ruby): a per-call
+  `http_response.rb` (Python's `exchange`/`send`; `send` is taken in Ruby): a per-call
   timeout (`request.options.timeout`), the `Authorizer` of the transmitter, which gets the
   `Faraday::Request` and sets headers on it, retries per `RetryOptions` on connection errors
   (`Faraday::ConnectionFailed`, `Faraday::TimeoutError`) and 408/429/5xx, one more try with a new
@@ -185,7 +205,7 @@ bundle exec rake build                        # the gems into pkg/
   attributes go at the end of the message as `key=value` pairs (`jti=... transmitter=...`). Pass
   blocks (`logger.debug { "..." }`) for messages that cost something. Metrics are the `Metrics`
   module under the Java names, `NoopMetrics` by default.
-- **Rack is spoken, not required.** `easyssf/receiver/rack` returns `[status, headers, body]` with
+- **Rack is spoken, not required.** `easy_ssf/rack` returns `[status, headers, body]` with
   lowercase header names and reads `env` directly; the rack gem is a development dependency only.
 - **Protocol facts carry their source.** Comments cite the specification and section (`SSF 1.0
   8.1.4.1`, `RFC 9967, section 2.4`) and name the real-world deviation they tolerate. Keep the

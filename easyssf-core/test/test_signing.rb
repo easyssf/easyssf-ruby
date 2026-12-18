@@ -1,8 +1,8 @@
 # frozen_string_literal: true
 
 require "test_helper"
-require "easyssf/core"
-require "easyssf/core/signing"
+require "easy_ssf"
+require "easy_ssf/signing"
 
 # The keys are OpenSSL::PKey objects where Python has the keys of joserfc, the key id is a
 # required keyword argument, and Ed25519 (EdDSA) is not supported: see the comments of the tests

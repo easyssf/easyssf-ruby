@@ -1,7 +1,7 @@
 # frozen_string_literal: true
 
 require "test_helper"
-require "easyssf/core"
+require "easy_ssf"
 
 # nil where Python has "" for an absent string, throughout.
 class SubjectTest < Minitest::Test

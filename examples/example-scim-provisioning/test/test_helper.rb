@@ -5,7 +5,7 @@ require "minitest/autorun"
 require "json"
 require "logger"
 require "rack/test"
-require "easyssf/testing"
+require "easy_ssf/testing"
 require "scim_provisioning"
 
 # What the tests of the example share.

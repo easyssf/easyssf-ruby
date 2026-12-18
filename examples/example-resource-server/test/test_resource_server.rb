@@ -5,7 +5,7 @@ require "minitest/autorun"
 require "json"
 require "logger"
 require "rack/test"
-require "easyssf/testing"
+require "easy_ssf/testing"
 require "resource_server"
 
 # The example resource server against the in-process test transmitter: it registers its stream,
@@ -191,7 +191,7 @@ class ResourceServerTest < Minitest::Test
     end
   end
 
-  # Not in the Python suite: the checks of auth.rb that the challenges above do not reach.
+  # Not in the Python suite: the checks of AccessTokens that the challenges above do not reach.
   def test_rejects_access_tokens_that_are_forged_expired_or_not_signed
     transmitter = TestTransmitter.new
     claims = { "iss" => transmitter.issuer, "sub" => "alice", "sid" => "s1", "iat" => Time.now.to_i }

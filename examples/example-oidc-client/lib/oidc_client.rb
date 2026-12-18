@@ -14,21 +14,21 @@
 
 require "logger"
 require "rack"
-require "easyssf/receiver"
-require "easyssf/receiver/rack"
+require "easy_ssf/receiver"
+require "easy_ssf/rack"
 
 require_relative "oidc_client/config"
+require_relative "oidc_client/logged_in_user"
+require_relative "oidc_client/login_state"
 require_relative "oidc_client/oidc"
+require_relative "oidc_client/session"
 require_relative "oidc_client/sessions"
+require_relative "oidc_client/revocation_check"
 require_relative "oidc_client/app"
+require_relative "oidc_client/application"
 
-# The example application, see <tt>lib/oidc_client.rb</tt>.
+# The example application; OidcClient.build assembles it.
 module OidcClient
-  # The parts of the application: the Rack application to serve (+rack_app+), the
-  # EasySsf::Receiver to start and close with the server (+receiver+), the session store
-  # (+sessions+, a Sessions) and the login (+oidc+, an Oidc).
-  Application = Data.define(:rack_app, :receiver, :sessions, :oidc)
-
   # Assembles the application from its Config: the receiver with the session store as its
   # session terminator, and the Rack application with the push endpoint, the health of the
   # receiver and the pages. Nothing is started and Keycloak is not called: start the receiver

@@ -6,6 +6,17 @@ libraries.
 
 ## [Unreleased]
 
+### Changed
+
+- The files follow the Zeitwerk naming convention: the directory is `easy_ssf` after the `EasySsf`
+  module and every class and module has the file its name gives (`EasySsf::JwtVerifier` in
+  `easy_ssf/jwt_verifier.rb`, `EasySsf::Caep::Event` in `easy_ssf/caep/event.rb`). The gems are
+  still loaded with `require` and do not depend on Zeitwerk. The entry points changed with it:
+  `require "easy_ssf"` (was `easyssf/core`), `"easy_ssf/signing"` (was `easyssf/core/signing`),
+  `"easy_ssf/receiver"` (was `easyssf/receiver`), `"easy_ssf/rack"` (was `easyssf/receiver/rack`)
+  and `"easy_ssf/testing"` (was `easyssf/testing`). The constants and their names did not change.
+  The examples follow the same layout.
+
 ### Added
 
 - `easyssf-core`: the vocabulary of the Shared Signals Framework, ported from easyssf-python:
@@ -15,7 +26,7 @@ libraries.
 - `easyssf-receiver`: the receiver, ported from easyssf-python on threads instead of asyncio:
   verification, de-duplication, push and poll delivery, stream management, typed handlers, token
   revocation, session termination, metrics, `ReceiverConfig`, `Receiver`, and the Rack
-  integration `easyssf/receiver/rack`.
+  integration `easy_ssf/rack`.
 - `easyssf-test`: `EasySsf::Testing::TestTransmitter`, an in-process transmitter behind a Faraday
   adapter, with `eventually`, `during`, `ManualClock` and the signing helpers.
 - `examples/`: a resource server that rejects access tokens of revoked sessions, an OIDC client

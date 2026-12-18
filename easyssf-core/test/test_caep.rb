@@ -1,7 +1,7 @@
 # frozen_string_literal: true
 
 require "test_helper"
-require "easyssf/core"
+require "easy_ssf"
 
 class CaepTest < Minitest::Test
   Caep = EasySsf::Caep

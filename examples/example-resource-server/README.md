@@ -8,19 +8,19 @@ makes the next API call with that session's token fail. The port of the Spring B
 `example-resource-server` of the Java library after the Python one, not published.
 
 The application contains no SSF specific code apart from the receiver configuration
-([`config.rb`](lib/resource_server/config.rb)) and a handler that logs the events
-([`app.rb`](lib/resource_server/app.rb)): `EasySsf::Receiver` assembles the receiver,
+(`ResourceServer.receiver_config`) and a handler that logs the events (`ResourceServer.audit`),
+both in [`lib/resource_server.rb`](lib/resource_server.rb): `EasySsf::Receiver` assembles the receiver,
 `EasySsf::Rack` provides the push endpoint, the health endpoint and the guard that rejects what
 the events revoked. What Spring Security does for the Java example is application code here:
-[`auth.rb`](lib/resource_server/auth.rb) validates the access tokens with the jwt gem and the keys
+[`access_tokens.rb`](lib/resource_server/access_tokens.rb) validates the access tokens with the jwt gem and the keys
 of the transmitter, which the receiver fetches anyway. Keycloak is the authorization server; the
 application only consumes its tokens.
 
 | File | |
 |---|---|
-| [`lib/resource_server/config.rb`](lib/resource_server/config.rb) | The receiver configuration: issuer, client credentials, the stream to register, PUSH or POLL |
-| [`lib/resource_server/auth.rb`](lib/resource_server/auth.rb) | Validates an access token: signature, `iss`, `exp`, `nbf` |
-| [`lib/resource_server/app.rb`](lib/resource_server/app.rb) | The receiver with the handler that logs events, the Sinatra API, the Rack application of both |
+| [`lib/resource_server.rb`](lib/resource_server.rb) | The receiver configuration (issuer, client credentials, the stream to register, PUSH or POLL), the receiver with the handler that logs events, the Rack application of receiver and API |
+| [`lib/resource_server/access_tokens.rb`](lib/resource_server/access_tokens.rb) | Validates an access token: signature, `iss`, `exp`, `nbf`; the `AccessToken` it returns and the `AuthError` it raises have files of their own |
+| [`lib/resource_server/api.rb`](lib/resource_server/api.rb) | The Sinatra API |
 | [`bin/resource-server`](bin/resource-server) | Starts the receiver and Puma |
 
 ## Run

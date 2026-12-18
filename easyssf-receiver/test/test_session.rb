@@ -3,8 +3,8 @@
 require "test_helper"
 require "logger"
 require "stringio"
-require "easyssf/receiver"
-require "easyssf/testing"
+require "easy_ssf/receiver"
+require "easy_ssf/testing"
 
 # SsfSessionTerminationEventHandlerTests and SsfSubjectClaimsMatcherTests of the Java library:
 # tests/test_session.py of the Python port, receiver/session_test.go of the Go port.
