@@ -8,7 +8,7 @@ gem "easyssf-core", path: "../../easyssf-core"
 gem "easyssf-receiver", path: "../../easyssf-receiver"
 
 gem "faraday", "~> 2.12"
-gem "jwt", "~> 3.1"
+gem "jwt", "~> 3.4"
 gem "puma", ">= 6.4"
 gem "sinatra", "~> 4.1"
 

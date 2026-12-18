@@ -9,7 +9,7 @@ PATH
     easyssf-receiver (0.9.0.dev)
       easyssf-core (= 0.9.0.dev)
       faraday (~> 2.12)
-      jwt (~> 3.1)
+      jwt (~> 3.4)
       logger
 
 PATH
@@ -18,7 +18,7 @@ PATH
     easyssf-test (0.9.0.dev)
       easyssf-core (= 0.9.0.dev)
       faraday (~> 2.12)
-      jwt (~> 3.1)
+      jwt (~> 3.4)
 
 GEM
   remote: https://rubygems.org/

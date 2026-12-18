@@ -16,6 +16,10 @@ libraries.
   `"easy_ssf/receiver"` (was `easyssf/receiver`), `"easy_ssf/rack"` (was `easyssf/receiver/rack`)
   and `"easy_ssf/testing"` (was `easyssf/testing`). The constants and their names did not change.
   The examples follow the same layout.
+- `easyssf-receiver` and `easyssf-test` require jwt 3.4 or later (`~> 3.4`, was `~> 3.1`): the
+  verifier rescues `JWT::SignatureError`, which jwt has from 3.3.0, and reads the SET with the
+  `strict_base64url` option of `JWT::EncodedToken`, which it has from 3.4.0. With an older jwt a
+  push was answered with 500 (`NameError`).
 
 ### Added
 

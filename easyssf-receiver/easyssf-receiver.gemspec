@@ -22,6 +22,6 @@ Gem::Specification.new do |spec|
 
   spec.add_dependency "easyssf-core", version
   spec.add_dependency "faraday", "~> 2.12"
-  spec.add_dependency "jwt", "~> 3.1"
+  spec.add_dependency "jwt", "~> 3.4"
   spec.add_dependency "logger"
 end
