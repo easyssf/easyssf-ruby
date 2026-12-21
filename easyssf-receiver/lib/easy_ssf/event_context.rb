@@ -10,14 +10,33 @@ module EasySsf
     attr_reader :delivery_method
     # The subject of the SET, taken from its top-level +sub_id+ claim; empty if the SET has none.
     attr_reader :subject
+    # The issuers the transmitter of the SET is responsible for: its own, the +iss+ of the SET,
+    # first, and those the receiver was told it may name subjects of
+    # (<tt>easyssf.receiver.subject-issuers</tt>); a frozen Array. A handler acts on the users,
+    # sessions and tokens of these issuers only, whatever the subject of the event names: the
+    # signature of a SET proves who sent it, not that the sender is responsible for the subject.
+    # With several transmitters, the identity providers of the tenants of an application for
+    # instance, this keeps one from ending the sessions of the users of another.
+    attr_reader :subject_issuers
 
     # +token+ is the verified SET, +delivery+ how it arrived (a DeliveryMethod, its name or a
-    # Symbol).
-    def initialize(token, delivery)
+    # Symbol), +subject_issuers+ the issuers the transmitter of the SET is responsible for besides
+    # its own, see #subject_issuers; none by default.
+    def initialize(token, delivery, subject_issuers = nil)
       @event_token = token
       @subject = Subject.from_claims(token.subject_id)
       @delivery_method = DeliveryMethod.of(delivery)
+      issuers = Claims.blank?(token.issuer) ? [] : [token.issuer]
+      Array(subject_issuers).each do |issuer|
+        issuers << issuer unless Claims.blank?(issuer) || issuers.include?(issuer)
+      end
+      @subject_issuers = issuers.freeze
       freeze
+    end
+
+    # Whether +issuer+ is one of the #subject_issuers.
+    def subject_issuer?(issuer)
+      @subject_issuers.include?(issuer)
     end
 
     # The key for making the side effects of a handler idempotent, the issuer and +jti+ of the

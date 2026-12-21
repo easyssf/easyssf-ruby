@@ -18,6 +18,8 @@ class SessionsTest < Minitest::Test
     config = EasySsf.default_receiver_config
     config.transmitter_issuer = transmitter.issuer
     config.expected_audience = EasySsf::Testing::AUDIENCE
+    # the test transmitter is not the identity provider the users logged in at
+    config.subject_issuers = [IDP]
     receiver = EasySsf::Receiver.new(config, http_client: transmitter.client, session_terminator: sessions,
                                              logger: quiet)
 
@@ -38,14 +40,21 @@ class SessionsTest < Minitest::Test
     second = logged_in(sessions, IDP, "alice", "s2")
     sessions.start # a session without a user, a login in progress
 
-    assert_equal 0, sessions.terminate_sessions(EasySsf::Subject.from_claims(Subjects.opaque("s9")))
-    assert_equal 0, sessions.terminate_sessions(EasySsf::Subject.from_claims(session_of("https://other.example",
-                                                                                        "alice", "s1")))
-    assert_equal 1, sessions.terminate_sessions(EasySsf::Subject.from_claims(session_of(IDP, "alice", "s1")))
+    terminated = ->(identifier, issuers = [IDP]) { sessions.terminate_sessions(subject(identifier), issuers) }
+
+    assert_equal 0, terminated.call(Subjects.opaque("s9"))
+    assert_equal 0, terminated.call(session_of("https://other.example", "alice", "s1"))
+    # within the issuers of the transmitter only: the session of a user of another issuer stays
+    assert_equal 0, terminated.call(Subjects.opaque("s1"), ["https://other.example"])
+    assert_equal 1, terminated.call(session_of(IDP, "alice", "s1"))
     assert_nil sessions.find(first.id)
     assert_same second, sessions.find(second.id)
-    assert_equal 1, sessions.terminate_sessions(EasySsf::Subject.from_claims(Subjects.iss_sub(IDP, "alice")))
+    assert_equal 1, terminated.call(Subjects.iss_sub(IDP, "alice"))
     assert_equal 1, sessions.size, "the session without a user stays"
+  end
+
+  def subject(identifier)
+    EasySsf::Subject.from_claims(identifier)
   end
 
   def test_revocation_check_ends_a_session_revoked_after_the_login

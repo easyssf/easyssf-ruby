@@ -30,6 +30,20 @@ module EasySsf
   # names it is rejected as +invalid_key+, signed with an algorithm that is not accepted.
   SUPPORTED_ALGORITHMS = %w[RS256 RS384 RS512 PS256 PS384 PS512 ES256 ES384 ES512].freeze
 
+  # The longest +jti+ a SET may have, in characters. RFC 7519 sets no limit, but the +jti+ is what
+  # the receiver remembers a SET by, and the SQL stores of the other ports keep it in a column of
+  # this length: a SET with a longer one could neither be recorded as processed nor be
+  # acknowledged, and would be delivered again for good.
+  MAX_JTI_LENGTH = 255
+
+  # The JWS algorithms a SET may be signed with unless others are configured: RSA with PKCS #1
+  # v1.5 or PSS padding and ECDSA on the curves P-384 and P-521. Neither SSF 1.0 nor the CAEP
+  # Interoperability Profile prescribes an algorithm; the profile required +RS256+ in earlier
+  # drafts. +ES256+, the algorithm on a 256-bit elliptic curve, is left out, as
+  # draft-jones-jose-update-alg-recommendations deprecates it; it is accepted when asked for, with
+  # a warning.
+  DEFAULT_ACCEPTED_ALGORITHMS = %w[RS256 RS384 RS512 PS256 PS384 PS512 ES384 ES512].freeze
+
   # Verifies an encoded Security Event Token (RFC 8417): its signature and claims, in JWS compact
   # serialization. A duck type: anything that responds to +verify+. It is used by several threads
   # at once.

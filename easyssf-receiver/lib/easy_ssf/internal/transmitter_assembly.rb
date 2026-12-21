@@ -10,8 +10,10 @@ module EasySsf
     class TransmitterAssembly
       # +config+ is the ReceiverConfig, +client+ the Faraday::Connection the transmitters are
       # called with, +processor+ the Processor the pollers hand their SETs to, +acks+ the
-      # PollAckStore, +clock+, +metrics+ and +logger+ the ones of the receiver.
-      def initialize(config:, client:, processor:, acks:, clock:, metrics:, logger:)
+      # PollAckStore, +clock+, +metrics+ and +logger+ the ones of the receiver, +assertions+ its
+      # +client_assertion_provider+.
+      def initialize(config:, client:, processor:, acks:, clock:, metrics:, logger:, assertions: nil)
+        @assertions = assertions
         @config = config
         @client = client
         @processor = processor
@@ -27,6 +29,8 @@ module EasySsf
       # Raises ConfigurationError for what the validation of the configuration could not see.
       def build(name, config)
         assemble(name, config)
+      rescue ConfigurationError
+        raise
       rescue UriPolicyError, ArgumentError => e
         raise ConfigurationError, ["transmitter #{name}: #{e.message}"]
       end
@@ -58,7 +62,7 @@ module EasySsf
           end
         end
 
-        tokens = token_provider(config, calls)
+        tokens = token_provider(prefix, config, calls)
         authorizer = Authorizers.new(headers, BearerToken.of(tokens))
         stream = ReceiverStream.new
         push_header = config.push.expected_auth_header
@@ -67,7 +71,8 @@ module EasySsf
           stream_client: StreamClient.new(metadata, @client, authorizer: authorizer, **calls), stream: stream,
           verification: StreamVerification.new(stream.method(:stream_id), logger: @log),
           auto_start_polling: config.poll.auto_startup,
-          push_authorization_header: Claims.blank?(push_header) ? nil : push_header.strip
+          push_authorization_header: Claims.blank?(push_header) ? nil : push_header.strip,
+          subject_issuers: Array(config.subject_issuers).reject { |other| Claims.blank?(other) }.map(&:strip)
         )
         transmitter.keys = jwk_set_source(config, metadata, headers, calls, issuer, prefix)
         transmitter.verifier = JwtVerifier.new(issuer, transmitter.keys,
@@ -107,7 +112,7 @@ module EasySsf
       def verifier_options(config, stream, described, prefix)
         validation = config.set_validation
         options = {
-          clock: @clock, min_rsa_key_size: validation.min_rsa_key_size,
+          clock: @clock, logger: @log, min_rsa_key_size: validation.min_rsa_key_size,
           require_type_header: validation.require_type_header, clock_skew: validation.clock_skew,
           subject_compatibility: config.subject_compatibility, # validated
           accepted_algorithms: config.effective_accepted_algorithms.map { |algorithm| algorithm.to_s.strip }
@@ -145,7 +150,7 @@ module EasySsf
         end
       end
 
-      def token_provider(config, calls)
+      def token_provider(prefix, config, calls)
         token = config.transmitter_access_token.to_s.strip
         return FixedToken.new(token) unless token.empty?
 
@@ -156,10 +161,61 @@ module EasySsf
           policy: calls[:policy], scopes: oauth2.scopes,
           authenticate_with_request_body: oauth2.authenticates_with_request_body?, # validated
           expiry_safety_window: oauth2.expiry_safety_window, additional_parameters: oauth2.additional_parameters,
-          timeout: calls[:timeout], max_response_size: calls[:max_response_size], clock: @clock
+          timeout: calls[:timeout], max_response_size: calls[:max_response_size], clock: @clock, logger: @log
         )
-        ClientCredentialsTokenProvider.new(@client, oauth2.token_uri, oauth2.client_id, oauth2.client_secret,
-                                           options: options)
+        client_id = oauth2.client_id&.strip
+        case oauth2.authentication_method
+        when TLS_CLIENT_AUTH
+          # the certificate is the one of the HTTP client, http_client
+          ClientCredentialsTokenProvider.with_tls_client_authentication(@client, oauth2.token_uri, client_id,
+                                                                        options: options)
+        when CLIENT_ASSERTION
+          ClientCredentialsTokenProvider.with_client_assertion(
+            @client, oauth2.token_uri, client_id, client_assertions(prefix, oauth2), options: options
+          )
+        when PRIVATE_KEY_JWT then private_key_jwt(prefix, oauth2, client_id, options)
+        else
+          ClientCredentialsTokenProvider.new(@client, oauth2.token_uri, client_id, oauth2.client_secret,
+                                             options: options)
+        end
+      end
+
+      # Where the client assertion comes from: the configured file or the provider of the receiver.
+      def client_assertions(prefix, oauth2)
+        file = oauth2.client_assertion.file.to_s.strip
+        # the file may appear later, it is read with every token request
+        return FileClientAssertionProvider.new(file) unless file.empty?
+        return @assertions unless @assertions.nil?
+
+        raise ConfigurationError, [
+          "#{prefix}oauth2.client-assertion.file: The file with the client assertion or a " \
+          "client_assertion_provider of the receiver is required for " \
+          "#{prefix}oauth2.client-authentication-method = client-assertion"
+        ]
+      end
+
+      def private_key_jwt(prefix, oauth2, client_id, options)
+        jwt = oauth2.private_key_jwt
+        begin
+          # never the value in a message: it may be the key itself
+          key = EasySsf.load_private_key(jwt.private_key.to_s, password: jwt.private_key_password)
+        rescue SystemCallError => e
+          reason = SystemCallError.new(nil, e.errno).message
+        rescue IOError, ArgumentError => e
+          reason = e.message
+        end
+        if key.nil?
+          raise ConfigurationError,
+                ["#{prefix}oauth2.private-key-jwt.private-key: The private key could not be read: #{reason}"]
+        end
+
+        options = options.with(client_assertion_algorithm: jwt.algorithm, client_assertion_audience: jwt.audience)
+        begin
+          ClientCredentialsTokenProvider.with_private_key_jwt(@client, oauth2.token_uri, client_id, key,
+                                                              key_id: jwt.key_id, options: options)
+        rescue ArgumentError => e
+          raise ConfigurationError, ["#{prefix}oauth2.private-key-jwt: #{e.message}"]
+        end
       end
 
       def registrar(config, transmitter)

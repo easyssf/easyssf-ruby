@@ -17,6 +17,7 @@ class StreamTest < Minitest::Test
   include EasySsf::Testing::Waiting
 
   TestTransmitter = EasySsf::Testing::TestTransmitter
+  ManualClock = EasySsf::Testing::ManualClock
   CLIENT_ID = EasySsf::Testing::CLIENT_ID
   CLIENT_SECRET = EasySsf::Testing::CLIENT_SECRET
 
@@ -745,5 +746,162 @@ class StreamTest < Minitest::Test
                                                                       nil)))
 
     assert_predicate verification, :pending?
+  end
+
+  # A client that answers the calls to the stream configuration endpoint itself and passes the
+  # others on to the transmitter; the +Answering+ transport of the Python tests. +method+ is the
+  # HTTP method that is answered, +nil+ for any; the block is given the request body and returns
+  # the response body.
+  def answering(transmitter, method, status)
+    EasySsf::Testing.client_for(transmitter) do |request|
+      next nil unless request.path.end_with?("/ssf/streams") && [nil, request.http_method].include?(method)
+
+      EasySsf::Testing::Response.new(status, {}, yield(request.body))
+    end
+  end
+
+  def test_failed_call_does_not_report_the_body_of_the_transmitter_as_it_is
+    transmitter = TestTransmitter.new
+    # a transmitter that echoes the rejected stream configuration with its error
+    echoing = answering(transmitter, "POST", 400) do |request|
+      '{"err": "invalid_stream", "description": "The delivery with Bearer s3cr3t is not acceptable", ' \
+        "\"stream\": #{request}}"
+    end
+    raised = assert_raises(StreamError) do
+      stream_client(transmitter, echoing).create_stream(push_stream("CaepSessionRevoked"))
+    end
+
+    assert_equal 400, EasySsf.stream_status_of(raised)
+    message = raised.message
+
+    refute_includes message, "s3cr3t", "the Authorization header of the push endpoint is in the message"
+    refute_includes message, "authorization_header"
+    assert_includes message, "invalid_stream"
+    assert_includes message, "The delivery with *** is not acceptable"
+    # a body that is no error document is left out
+    plain = answering(transmitter, nil, 502) { "<html>Bad Gateway</html>" }
+    raised = assert_raises(StreamError) { stream_client(transmitter, plain).streams }
+
+    refute_includes raised.message, "html"
+    assert raised.message.end_with?("failed with status 502")
+  end
+
+  def test_error_of_a_failed_call_is_the_code_and_description_of_oauth_too_and_not_longer_than_a_log_line
+    transmitter = TestTransmitter.new
+    document = JSON.generate({ "error" => "access_denied", "error_description" => "x" * 1000, "other" => "left out" })
+    refusing = answering(transmitter, nil, 403) { document }
+    raised = assert_raises(StreamError) { stream_client(transmitter, refusing).streams }
+    message = raised.message
+
+    assert_includes message, "failed with status 403: access_denied, xxx"
+    assert message.end_with?("...")
+    assert_operator message.length, :<, 500
+    refute_includes message, "left out"
+  end
+
+  def test_rejected_access_token_of_a_stream_call_is_not_sent_again_when_there_is_no_other
+    transmitter = TestTransmitter.new
+    stale = Authorizers.new(StaticHeaders.new({ "X-Tenant" => "acme" }), BearerToken.new(FixedToken.new("stale")))
+    client = StreamClient.new(metadata_resolver(transmitter), transmitter.client, authorizer: stale)
+    # the metadata is resolved with the first call
+    assert_raises(StreamError) { client.streams }
+    before = transmitter.requests
+    raised = assert_raises(StreamError) { client.streams }
+
+    assert_equal 401, EasySsf.stream_status_of(raised)
+    assert_equal 1, transmitter.requests - before, "the same token was sent once"
+  end
+
+  def test_registrar_sends_a_changed_authorization_header_to_the_existing_stream
+    transmitter = TestTransmitter.new
+    register = lambda do |header|
+      desired = StreamConfiguration.push("https://app.example/ssf/push", authorization_header: header,
+                                                                         events_requested: ["CaepSessionRevoked"],
+                                                                         description: "test stream")
+      managed(transmitter, ReceiverStream.new, desired).register.stream_id
+    end
+    stream_id = register.call("Bearer first")
+
+    assert_equal "Bearer first", transmitter.push_authorization_header(stream_id), "created with the header"
+    # the transmitter keeps the header to itself, so the registrar cannot tell that it changed:
+    # the delivery is sent again
+    assert_equal stream_id, register.call("Bearer second")
+    assert_equal "Bearer second", transmitter.push_authorization_header(stream_id)
+    assert_equal 1, transmitter.streams.size
+    # a stream without a header to expect is only looked up
+    before = transmitter.requests
+    register.call(nil)
+
+    assert_equal 3, transmitter.requests - before, "metadata, token, list"
+  end
+
+  def test_registrar_takes_the_authorization_header_for_sent_only_when_the_transmitter_returns_it
+    stream = lambda do |header|
+      StreamConfiguration.push("https://app.example/ssf/push", authorization_header: header,
+                                                               events_requested: ["CaepSessionRevoked"])
+    end
+
+    assert EasySsf.has_desired_authorization_header?(stream.call("Bearer a"), stream.call("Bearer a"))
+    refute EasySsf.has_desired_authorization_header?(stream.call("Bearer a"), stream.call("Bearer b"))
+    refute EasySsf.has_desired_authorization_header?(stream.call(nil), stream.call("Bearer b")),
+           "kept to itself, or not set"
+    assert EasySsf.has_desired_authorization_header?(stream.call("Bearer a"), stream.call(nil)), "no header to expect"
+    assert EasySsf.has_desired_authorization_header?(poll_stream, stream.call(nil))
+  end
+
+  def test_unanswered_verification_request_is_forgotten_after_its_lifetime
+    clock = ManualClock.new
+    verification = StreamVerification.new(-> { "s-1" }, clock: clock)
+    verification.new_state
+    raised = assert_raises(RejectedError) { verification.check(verification_event("s-1", "other")) }
+
+    assert_equal ErrorCode::INVALID_STATE, code(raised), "rejected while the request is waited for"
+    clock.advance(EasySsf::DEFAULT_PENDING_STATE_LIFETIME + 1)
+
+    refute_predicate verification, :pending?, "forgotten"
+    # the answer went to another instance, say: events with another state are accepted again
+    verification.logger = quiet
+    verification.check(verification_event("s-1", "other"))
+    # and the state itself is one the receiver did not ask for
+    strict = StreamVerification.new(-> { "s-1" }, clock: clock, reject_unrequested_state: true,
+                                                  pending_state_lifetime: 60)
+    state = strict.new_state
+    clock.advance(61)
+    raised = assert_raises(RejectedError) { strict.check(verification_event("s-1", state)) }
+
+    assert_equal ErrorCode::INVALID_STATE, code(raised), "expired"
+  end
+
+  def test_keeps_the_most_recent_verification_requests_only
+    clock = ManualClock.new
+    verification = StreamVerification.new(-> { "s-1" }, clock: clock, reject_unrequested_state: true)
+    first = verification.new_state
+    clock.advance(1)
+    second = verification.new_state
+    (EasySsf::MAX_PENDING_VERIFICATION_STATES - 1).times do
+      clock.advance(0.001)
+      verification.new_state
+    end
+    raised = assert_raises(RejectedError) { verification.check(verification_event("s-1", first)) }
+
+    assert_equal ErrorCode::INVALID_STATE, code(raised), "the request that was sent first made room"
+    verification.check(verification_event("s-1", second))
+  end
+
+  def test_verification_set_that_is_delivered_again_is_not_rejected_for_its_used_state
+    clock = ManualClock.new
+    verification = StreamVerification.new(-> { "s-1" }, clock: clock, reject_unrequested_state: true)
+    state = verification.new_state
+    verification.new_state
+    verification.check(verification_event("s-1", state))
+    # a handler failed on the SET, or it is a duplicate: delivered again, while another request
+    # is pending
+    verification.check(verification_event("s-1", state))
+
+    assert_predicate verification, :pending?, "the other request is still pending"
+    clock.advance(EasySsf::DEFAULT_PENDING_STATE_LIFETIME + 1)
+    raised = assert_raises(RejectedError) { verification.check(verification_event("s-1", state)) }
+
+    assert_equal ErrorCode::INVALID_STATE, code(raised), "only for the lifetime of a verification request"
   end
 end

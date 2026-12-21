@@ -25,6 +25,7 @@ module EasySsf
   # unknown issuer is rejected.
   class IssuerRoutingVerifier
     include Verifier
+    include KnowsIssuer
 
     # +verifiers+ is the Verifier of each transmitter by its issuer (a Hash).
     def initialize(verifiers)
@@ -35,6 +36,11 @@ module EasySsf
     # The issuers the verifier knows.
     def issuers
       @verifiers.keys
+    end
+
+    # Implements KnowsIssuer: the issuers that have a verifier.
+    def knows_issuer?(issuer)
+      !issuer.nil? && @verifiers.key?(issuer)
     end
 
     # Verifies the SET with the verifier of its issuer.

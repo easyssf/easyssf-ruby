@@ -2,6 +2,8 @@
 
 require "test_helper"
 require "logger"
+require "stringio"
+require "tmpdir"
 require "easy_ssf/receiver"
 require "easy_ssf/testing"
 
@@ -9,6 +11,13 @@ require "easy_ssf/testing"
 # of the Go port, +tests/test_transmitter.py+ of the Python port: the URI policy, the metadata
 # locations, redirects, the client credentials token provider, and the transmitters of a
 # configured receiver.
+#
+# Changed, because it tests what only Python has:
+# test_sync_callable_provides_the_client_assertion_from_a_worker_thread is
+# test_callable_provides_the_client_assertion_on_the_thread_that_asks_for_the_token (there is no
+# event loop to keep free). Keys are OpenSSL::PKey objects where Python has joserfc and
+# cryptography keys, and there is no Ed25519 key to refuse as a signing key of the SETs, only as
+# the key of a client assertion.
 class TransmitterTest < Minitest::Test
   include EasySsf
   include EasySsf::Testing::Waiting
@@ -912,5 +921,562 @@ class TransmitterTest < Minitest::Test
     response = EasySsf.send_request(client, "GET", "https://transmitter.example/a", max_response_size: 100)
 
     assert_equal "ok", response.body
+  end
+
+  # -- client authentication without a secret ----------------------------------------------------------
+  # ClientCredentialsSsfTransmitterTokenProviderTests and ClientAuthenticationEndToEndTests
+
+  T = EasySsf::Testing
+  CLIENT_ID = T::CLIENT_ID
+  CLIENT_SECRET = T::CLIENT_SECRET
+  ACCESS_TOKEN = T::ACCESS_TOKEN
+  CLUSTER = "https://kubernetes.example"
+  ACCOUNT = "system:serviceaccount:apps:receiver"
+
+  # Records the form and the +Authorization+ header of every token request on its way to the
+  # transmitter.
+  class TokenRequests
+    attr_reader :forms, :basics, :client
+
+    def initialize(test)
+      @forms = []
+      @basics = []
+      @client = EasySsf::Testing.client_for(test) do |request|
+        if request.url.to_s == test.token_url
+          @forms << URI.decode_www_form(request.body).to_h
+          @basics << request.headers["Authorization"]
+        end
+        nil
+      end
+    end
+
+    def last
+      @forms.last
+    end
+  end
+
+  # The header and the claims of the client assertion of a token request.
+  def assertion_of(form)
+    assert_equal "urn:ietf:params:oauth:client-assertion-type:jwt-bearer", form["client_assertion_type"]
+    assertion = form["client_assertion"]
+    [JSON.parse(assertion.split(".").first.tr("-_", "+/").unpack1("m")), T.claims_of(assertion)]
+  end
+
+  # The key as PEM: PKCS #8, encrypted with the password if there is one, or the traditional
+  # format of the key type (PKCS #1, SEC 1).
+  def pem_of(key, password: nil, traditional: false)
+    return key.to_pem if traditional
+    return key.private_to_pem if password.nil?
+
+    key.private_to_pem(OpenSSL::Cipher.new("aes-256-cbc"), password)
+  end
+
+  def ec_key(curve = "secp384r1")
+    OpenSSL::PKey::EC.generate(curve)
+  end
+
+  def in_an_hour
+    Time.now.utc + 3600
+  end
+
+  def unavailable(provider)
+    assert_raises(TransmitterUnavailableError) { provider.access_token }
+  end
+
+  def test_basic_credentials_are_form_encoded_before_they_are_joined
+    test = TestTransmitter.new
+    requests = TokenRequests.new(test)
+    provider = ClientCredentialsTokenProvider.new(requests.client, test.token_url, "app/1:x", "s+c%r t")
+    unavailable(provider)
+    # RFC 6749, section 2.3.1
+    assert_equal "Basic #{["app%2F1%3Ax:s%2Bc%25r+t"].pack("m0")}", requests.basics[0]
+  end
+
+  def test_client_authenticating_with_its_certificate_sends_its_id_and_no_secret
+    test = TestTransmitter.new
+    requests = TokenRequests.new(test)
+    provider = ClientCredentialsTokenProvider.with_tls_client_authentication(requests.client, test.token_url, CLIENT_ID)
+    # the in-process client has no handshake and so no certificate: refused, but asked properly
+    unavailable(provider)
+    form = requests.last
+
+    assert_equal [CLIENT_ID, "client_credentials"], form.values_at("client_id", "grant_type")
+    refute form.key?("client_secret")
+    refute form.key?("client_assertion")
+    assert_nil requests.basics[0]
+  end
+
+  def test_private_key_jwt_needs_a_key_and_an_algorithm_that_fits_it
+    test = TestTransmitter.new
+    new_provider = lambda do |key, algorithm = nil|
+      options = EasySsf.default_client_credentials_options.with(client_assertion_algorithm: algorithm)
+      ClientCredentialsTokenProvider.with_private_key_jwt(test.client, test.token_url, CLIENT_ID, key, options: options)
+    end
+    rsa_key = T.shared_key.key
+    p384 = ec_key
+
+    [nil, OpenSSL::PKey.generate_key("ED25519"), "secret", rsa_key.public_key,
+     OpenSSL::PKey::EC.generate("secp256k1")].each do |key|
+      assert_match(/RSA key or an EC key/, assert_raises(ArgumentError) { new_provider.call(key) }.message)
+    end
+    [[rsa_key, "ES256"], [p384, "RS256"], [p384, "ES256"], [rsa_key, "HS256"]].each do |key, algorithm|
+      failed = assert_raises(ArgumentError, algorithm) { new_provider.call(key, algorithm) }
+
+      assert_match(/does not fit the key/, failed.message)
+    end
+    [nil, "", "RS256", "RS384", "RS512", "PS256", "PS384", "PS512"].each do |algorithm|
+      new_provider.call(rsa_key, algorithm)
+    end
+    new_provider.call(p384, "ES384")
+    failed = assert_raises(ArgumentError) do
+      ClientCredentialsTokenProvider.with_private_key_jwt(test.client, test.token_url, " ", rsa_key)
+    end
+
+    assert_match(/client id/, failed.message)
+  end
+
+  def test_private_key_jwt_sends_a_new_signed_assertion_with_every_token_request
+    test = TestTransmitter.new
+    key = T.shared_key.with_key_id("receiver-key")
+    test.require_private_key_jwt(key)
+    requests = TokenRequests.new(test)
+    provider = ClientCredentialsTokenProvider.with_private_key_jwt(
+      requests.client, test.token_url, CLIENT_ID, key.key, key_id: "receiver-key"
+    )
+
+    assert_equal ACCESS_TOKEN, provider.access_token, test.client_authentication_failures.inspect
+    header, claims = assertion_of(requests.last)
+
+    assert_equal({ "alg" => "RS256", "typ" => "JWT", "kid" => "receiver-key" }, header)
+    assert_equal [CLIENT_ID, CLIENT_ID, test.token_url], claims.values_at("iss", "sub", "aud")
+    refute_nil claims["jti"]
+    assert_equal 60, claims["exp"] - claims["iat"]
+    assert_equal CLIENT_ID, requests.last["client_id"]
+    refute requests.last.key?("client_secret")
+    assert_nil requests.basics[0]
+    # the transmitter takes an assertion once: the next token request carries a new one
+    provider.invalidate
+    provider.access_token
+
+    refute_equal claims["jti"], assertion_of(requests.last)[1]["jti"], "a new jti"
+    assert_empty test.client_authentication_failures
+    refute_includes provider.inspect, "PRIVATE"
+    assert_includes provider.inspect, "private_key_jwt"
+  end
+
+  def test_private_key_jwt_algorithm_follows_the_key_and_audience_and_algorithm_are_configurable
+    test = TestTransmitter.new
+    [%w[prime256v1 ES256], %w[secp384r1 ES384], %w[secp521r1 ES512]].each do |curve, algorithm|
+      key = ec_key(curve)
+      test.require_private_key_jwt(key)
+      requests = TokenRequests.new(test)
+      log = StringIO.new
+      options = EasySsf.default_client_credentials_options.with(logger: Logger.new(log))
+      provider = ClientCredentialsTokenProvider.with_private_key_jwt(
+        requests.client, test.token_url, CLIENT_ID, key, options: options
+      )
+
+      assert_equal ACCESS_TOKEN, provider.access_token, [algorithm, test.client_authentication_failures].inspect
+      header, = assertion_of(requests.last)
+
+      assert_equal algorithm, header["alg"]
+      refute header.key?("kid")
+      # ES256 is being deprecated: used with a warning
+      assert_equal algorithm == "ES256", log.string.include?("256-bit elliptic curves"), algorithm
+    end
+    key = T.shared_key
+    test.require_private_key_jwt(key)
+    requests = TokenRequests.new(test)
+    # an authorization server that expects its issuer as the audience
+    options = EasySsf.default_client_credentials_options.with(
+      client_assertion_algorithm: "PS384", client_assertion_audience: test.issuer
+    )
+    provider = ClientCredentialsTokenProvider.with_private_key_jwt(
+      requests.client, test.token_url, CLIENT_ID, key.key, options: options
+    )
+
+    assert_equal ACCESS_TOKEN, provider.access_token, test.client_authentication_failures.inspect
+    header, claims = assertion_of(requests.last)
+
+    assert_equal ["PS384", test.issuer], [header["alg"], claims["aud"]]
+  end
+
+  def test_assertion_signed_with_another_key_than_the_one_of_the_client_is_refused
+    test = TestTransmitter.new
+    test.require_private_key_jwt(ec_key)
+    unavailable(ClientCredentialsTokenProvider.with_private_key_jwt(test.client, test.token_url, CLIENT_ID, ec_key))
+    # nor is a client with a secret taken where an assertion is required
+    unavailable(ClientCredentialsTokenProvider.new(test.client, test.token_url, CLIENT_ID, CLIENT_SECRET))
+    failures = test.client_authentication_failures
+
+    assert_equal 2, failures.size, failures.inspect
+    assert_includes failures[0], "not signed with a key of the client"
+    assert_includes failures[1], "client_assertion"
+    # an assertion for another audience
+    key = ec_key
+    test.require_private_key_jwt(key)
+    options = EasySsf.default_client_credentials_options.with(
+      client_assertion_audience: "https://another-server.example"
+    )
+    unavailable(
+      ClientCredentialsTokenProvider.with_private_key_jwt(test.client, test.token_url, CLIENT_ID, key, options: options)
+    )
+
+    assert_includes test.client_authentication_failures.last, "aud"
+  end
+
+  def test_fails_without_client_assertion_and_asks_for_it_again
+    test = TestTransmitter.new
+    platform = T.generate_key(2048, "cluster")
+    test.require_client_assertion(CLUSTER, ACCOUNT, platform)
+    asked = 0
+    assertion = nil
+    assertions = lambda do
+      asked += 1
+      raise "the platform has not issued the token yet" if assertion.nil?
+
+      assertion
+    end
+    requests = TokenRequests.new(test)
+    provider = ClientCredentialsTokenProvider.with_client_assertion(requests.client, test.token_url, nil, assertions)
+
+    assert_match(/could not obtain the client assertion/, unavailable(provider).message)
+    assert_equal 0, test.requests, "fails like an unavailable token endpoint, without a request"
+    assertion = "  "
+
+    assert_match(/there is no client assertion/, unavailable(provider).message)
+    assert_equal 0, test.requests
+    assertion = issued = test.sign_client_assertion(platform, CLUSTER, ACCOUNT, in_an_hour)
+
+    assert_equal ACCESS_TOKEN, provider.access_token, test.client_authentication_failures.inspect
+    assert_equal 3, asked
+    # the assertion alone tells the client: no client_id
+    refute requests.last.key?("client_id")
+    assert_equal issued, requests.last["client_assertion"]
+    # the token of a platform is presented until the platform replaces it
+    provider.invalidate
+
+    assert_equal ACCESS_TOKEN, provider.access_token, test.client_authentication_failures.inspect
+    assert_raises(ArgumentError) do
+      ClientCredentialsTokenProvider.with_client_assertion(test.client, test.token_url, nil, 42)
+    end
+  end
+
+  def test_client_assertion_is_read_from_the_file_for_every_token_request
+    Dir.mktmpdir do |directory|
+      test = TestTransmitter.new
+      platform = T.generate_key(2048, "cluster")
+      test.require_client_assertion(CLUSTER, ACCOUNT, platform)
+      file = File.join(directory, "token")
+      requests = TokenRequests.new(test)
+      assertions = FileClientAssertionProvider.new(file)
+      provider = ClientCredentialsTokenProvider.with_client_assertion(
+        requests.client, test.token_url, CLIENT_ID, assertions
+      )
+      # the file need not exist yet
+      unavailable(provider)
+      # an expired token, an empty file, the token of another workload, of another platform
+      other = T.generate_key(2048, "other-cluster")
+      [
+        test.sign_client_assertion(platform, CLUSTER, ACCOUNT, Time.now.utc - 60), "\n",
+        test.sign_client_assertion(platform, CLUSTER, "system:serviceaccount:apps:other", in_an_hour),
+        test.sign_client_assertion(other, CLUSTER, ACCOUNT, in_an_hour)
+      ].each do |content|
+        File.write(file, content)
+        unavailable(provider)
+      end
+      # the platform replaces the token
+      replaced = test.sign_client_assertion(platform, CLUSTER, ACCOUNT, in_an_hour)
+      File.write(file, "#{replaced}\n")
+
+      assert_equal ACCESS_TOKEN, provider.access_token, test.client_authentication_failures.inspect
+      assert_equal [replaced, CLIENT_ID], requests.last.values_at("client_assertion", "client_id")
+      # the file, never its content
+      assert_includes assertions.inspect, file
+      refute_includes assertions.inspect, replaced
+      assert_equal file, assertions.path
+    end
+  end
+
+  # A transmitter that serves over TLS and requires the certificate of the receiver; the block is
+  # given the transmitter, the TlsServer and the identity of the receiver.
+  def mutual_tls
+    test = TestTransmitter.new
+    identity = T.new_tls_identity("receiver")
+    test.require_client_certificate(identity)
+    test.start_tls(T.new_tls_identity("transmitter", test.host), identity) { |server| yield test, server, identity }
+  end
+
+  def test_client_without_certificate_gets_no_token
+    mutual_tls do |test, server, _|
+      unavailable(
+        ClientCredentialsTokenProvider.with_tls_client_authentication(server.client(nil), test.token_url, CLIENT_ID)
+      )
+
+      assert_equal ["The client presented no certificate"], test.client_authentication_failures
+    end
+  end
+
+  def test_client_with_a_certificate_the_transmitter_does_not_trust_gets_no_token
+    mutual_tls do |test, server, _|
+      stranger = T.new_tls_identity("stranger")
+      # the handshake fails
+      unavailable(
+        ClientCredentialsTokenProvider.with_tls_client_authentication(server.client(stranger), test.token_url,
+                                                                      CLIENT_ID)
+      )
+
+      assert_equal 0, test.token_requests
+    end
+  end
+
+  def test_access_token_is_of_no_use_to_a_client_without_the_certificate_it_is_bound_to
+    mutual_tls do |test, server, identity|
+      tokens = ClientCredentialsTokenProvider.with_tls_client_authentication(
+        server.client(identity), test.token_url, CLIENT_ID
+      )
+      token = tokens.access_token
+      # RFC 8705, section 3: with the token, but without the certificate
+      without = server.client(nil)
+      resolver = MetadataResolver.new(test.issuer, nil, without)
+      refused = assert_raises(StreamError) do
+        StreamClient.new(resolver, without, authorizer: FixedToken.new(token)).streams
+      end
+
+      assert_equal 401, refused.status
+      assert_empty StreamClient.new(resolver, server.client(identity), authorizer: FixedToken.new(token)).streams
+    end
+  end
+
+  # The configuration of a receiver that registers its stream and polls.
+  def receiver_that_polls(test)
+    config = EasySsf.default_receiver_config
+    config.transmitter_issuer = test.issuer
+    config.delivery_method = "poll"
+    config.oauth2.token_uri = test.token_url
+    config.oauth2.client_id = CLIENT_ID
+    config.stream.management = STREAM_MANAGEMENT_RECEIVER
+    config.poll.interval = 0.05
+    config
+  end
+
+  def quiet_receiver(config, **)
+    Receiver.new(config, logger: Logger.new(File::NULL), **)
+  end
+
+  # Runs a receiver from the token request to an acknowledged SET.
+  def registers_its_stream_and_polls(test, config, **)
+    recorder = Recorder.new
+    quiet_receiver(config, handlers: [recorder], **).run do
+      eventually(what: "the stream") { !test.streams.empty? }
+      claims = test.set_claims("CaepSessionRevoked", Subjects.iss_sub(test.issuer, "alice"))
+      claims["aud"] = Claims.audiences(test.streams[0]["aud"])[0]
+      test.queue_set(test.sign_set(claims))
+      eventually(what: "the acknowledged SET") { recorder.count == 1 && test.acknowledged_sets.size == 1 }
+    end
+
+    assert_empty test.client_authentication_failures
+  end
+
+  def test_receiver_with_a_certificate_registers_its_stream_and_polls
+    mutual_tls do |test, server, identity|
+      config = receiver_that_polls(test)
+      config.oauth2.client_authentication_method = "tls-client-auth"
+      # the HTTP client presents the certificate, to the token endpoint and to the transmitter
+      registers_its_stream_and_polls(test, config, http_client: server.client(identity))
+    end
+  end
+
+  def test_receiver_with_an_rsa_key_registers_its_stream_and_polls
+    test = TestTransmitter.new
+    key = T.shared_key.with_key_id("receiver-key")
+    test.require_private_key_jwt(key)
+    config = receiver_that_polls(test)
+    config.oauth2.client_authentication_method = "private-key-jwt"
+    # the PEM content itself, PKCS #1
+    config.oauth2.private_key_jwt.private_key = pem_of(key.key, traditional: true)
+    config.oauth2.private_key_jwt.key_id = "receiver-key"
+    config.oauth2.private_key_jwt.algorithm = "PS256"
+    registers_its_stream_and_polls(test, config, http_client: test.client)
+  end
+
+  def test_receiver_with_an_ec_key_registers_its_stream_and_polls
+    Dir.mktmpdir do |directory|
+      test = TestTransmitter.new
+      key = ec_key
+      test.require_private_key_jwt(key)
+      # the location of the key
+      file = File.join(directory, "receiver.key")
+      File.write(file, pem_of(key))
+      config = receiver_that_polls(test)
+      config.oauth2.client_authentication_method = "private_key_jwt"
+      config.oauth2.private_key_jwt.private_key = "file:#{file}"
+      registers_its_stream_and_polls(test, config, http_client: test.client)
+    end
+  end
+
+  def test_receiver_with_an_encrypted_key_and_its_password_registers_its_stream_and_polls
+    Dir.mktmpdir do |directory|
+      test = TestTransmitter.new
+      key = ec_key
+      test.require_private_key_jwt(key)
+      file = File.join(directory, "receiver.key")
+      File.write(file, pem_of(key, password: "s3same"))
+      config = receiver_that_polls(test)
+      config.oauth2.client_authentication_method = "private-key-jwt"
+      config.oauth2.private_key_jwt.private_key = file
+      # without the password, and with a wrong one: the start fails, and shows neither
+      [nil, "", "wr0ng"].each do |password|
+        config.oauth2.private_key_jwt.private_key_password = password
+        failed = assert_raises(ConfigurationError) { quiet_receiver(config, http_client: test.client) }
+
+        assert_match(/oauth2\.private-key-jwt\.private-key/, failed.message)
+        refute_includes failed.message, "wr0ng"
+        refute_includes failed.message, "BEGIN"
+      end
+      config.oauth2.private_key_jwt.private_key_password = "s3same"
+
+      refute_includes config.inspect, "s3same"
+      registers_its_stream_and_polls(test, config, http_client: test.client)
+    end
+  end
+
+  def test_receiver_with_an_assertion_of_the_platform_registers_its_stream_and_polls
+    Dir.mktmpdir do |directory|
+      test = TestTransmitter.new
+      platform = T.generate_key(2048, "cluster")
+      test.require_client_assertion(CLUSTER, ACCOUNT, platform)
+      file = File.join(directory, "token")
+      File.write(file, test.sign_client_assertion(platform, CLUSTER, ACCOUNT, in_an_hour))
+      config = receiver_that_polls(test)
+      config.oauth2.client_authentication_method = "client-assertion"
+      config.oauth2.client_assertion.file = file
+      registers_its_stream_and_polls(test, config, http_client: test.client)
+      # or from a provider of the application, without a client id
+      test.reset
+      config.oauth2.client_assertion.file = nil
+      config.oauth2.client_id = nil
+      failed = assert_raises(ConfigurationError) { quiet_receiver(config, http_client: test.client) }
+
+      assert_match(/oauth2\.client-assertion\.file/, failed.message)
+      provider = -> { test.sign_client_assertion(platform, CLUSTER, ACCOUNT, in_an_hour) }
+      registers_its_stream_and_polls(test, config, http_client: test.client, client_assertion_provider: provider)
+    end
+  end
+
+  def test_callable_provides_the_client_assertion_on_the_thread_that_asks_for_the_token
+    test = TestTransmitter.new
+    platform = T.generate_key(2048, "cluster")
+    test.require_client_assertion(CLUSTER, ACCOUNT, platform)
+    threads = Queue.new
+    provider = lambda do
+      threads << Thread.current.name
+      test.sign_client_assertion(platform, CLUSTER, ACCOUNT, in_an_hour)
+    end
+    config = receiver_that_polls(test)
+    config.oauth2.client_authentication_method = "client_assertion"
+    registers_its_stream_and_polls(test, config, http_client: test.client, client_assertion_provider: provider)
+
+    refute_predicate threads, :empty?
+    # a thread of the receiver, not the one of the test
+    refute_equal Thread.current.name, threads.pop
+  end
+
+  def test_private_key_that_cannot_be_read_fails_the_start_without_showing_it
+    Dir.mktmpdir do |directory|
+      test = TestTransmitter.new
+      config = receiver_that_polls(test)
+      config.oauth2.client_authentication_method = "private-key-jwt"
+
+      assert_match(/oauth2\.private-key-jwt\.private-key/, assert_raises(ConfigurationError) do
+        config.validate
+      end.message)
+      [
+        "-----BEGIN PRIVATE KEY-----\nc2VjcmV0\n-----END PRIVATE KEY-----\n",
+        "-----BEGIN ENCRYPTED PRIVATE KEY-----\nc2VjcmV0\n-----END ENCRYPTED PRIVATE KEY-----\n",
+        "-----BEGIN CERTIFICATE-----\nc2VjcmV0\n-----END CERTIFICATE-----\n",
+        OpenSSL::PKey.generate_key("ED25519").private_to_pem,
+        File.join(directory, "missing.key")
+      ].each do |key|
+        config.oauth2.private_key_jwt.private_key = key
+        failed = assert_raises(ConfigurationError) { quiet_receiver(config, http_client: test.client) }
+
+        assert_match(/oauth2\.private-key-jwt\.private-key/, failed.message)
+        refute_includes failed.message, "c2VjcmV0"
+        refute_includes failed.message, "BEGIN"
+      end
+      # a key that does not fit the configured algorithm
+      config.oauth2.private_key_jwt.private_key = pem_of(ec_key)
+      config.oauth2.private_key_jwt.algorithm = "RS256"
+      failed = assert_raises(ConfigurationError) { quiet_receiver(config, http_client: test.client) }
+
+      assert_match(/oauth2\.private-key-jwt: the algorithm RS256 does not fit/, failed.message)
+      config.oauth2.private_key_jwt.algorithm = "HS256"
+
+      assert_match(/oauth2\.private-key-jwt\.algorithm/, assert_raises(ConfigurationError) { config.validate }.message)
+      refute_includes config.inspect, "PRIVATE KEY"
+    end
+  end
+
+  def test_private_key_is_read_from_a_pem_document_with_a_certificate_before_it
+    identity = T.new_tls_identity("receiver")
+    key = EasySsf.parse_private_key_pem(identity.certificate_pem + identity.key_pem)
+
+    assert_kind_of OpenSSL::PKey::EC, key
+    assert_predicate key, :private?
+    assert_equal "prime256v1", key.group.curve_name
+    rsa_key = T.shared_key.key
+    [false, true].each do |traditional|
+      read = EasySsf.load_private_key(pem_of(rsa_key, traditional: traditional))
+
+      assert_kind_of OpenSSL::PKey::RSA, read
+      assert_equal rsa_key.public_to_der, read.public_to_der
+    end
+    encrypted = pem_of(rsa_key, password: "s3same")
+
+    assert_kind_of OpenSSL::PKey::RSA, EasySsf.parse_private_key_pem(encrypted, password: "s3same")
+    [nil, "", "wr0ng"].each do |password|
+      failed = assert_raises(ArgumentError) { EasySsf.parse_private_key_pem(encrypted, password: password) }
+
+      refute_includes failed.message, "BEGIN"
+    end
+    failed = assert_raises(ArgumentError) { EasySsf.parse_private_key_pem(identity.certificate_pem) }
+
+    assert_match(/no private key/, failed.message)
+  end
+
+  # -- SsfTransmittersTests: the issuers a transmitter is responsible for ------------------------------
+
+  def test_transmitter_is_responsible_for_its_own_issuer_unless_given_others
+    idp = "https://idp.example"
+    first = TestTransmitter.with_metadata(T::MetadataLocation::SSF, host: "first.example")
+    second = TestTransmitter.with_metadata(T::MetadataLocation::SSF, host: "second.example")
+    config = EasySsf.default_receiver_config
+    config.transmitter_issuer = first.issuer
+    config.expected_audience = T::AUDIENCE
+    other = EasySsf.default_transmitter_config
+    other.transmitter_issuer = second.issuer
+    other.expected_audience = T::AUDIENCE
+    # an SSF service next to the identity provider that issues the tokens
+    other.subject_issuers = [idp, " "]
+    config.transmitters = { "second" => other }
+    told = {}
+    handler = ->(event) { told[event.event_token.issuer] = event.subject_issuers }
+    receiver = quiet_receiver(config, http_client: T.client_for(first, second), handlers: [handler])
+
+    assert_empty receiver.transmitter("default").subject_issuers
+    assert_equal [idp], receiver.transmitter("second").subject_issuers
+    # both transmitters name alice of the identity provider; only the second speaks for it
+    [first, second].each do |transmitter|
+      encoded_set = transmitter.set("CaepSessionRevoked", Subjects.iss_sub(idp, "alice-of-#{transmitter.host}"))
+
+      assert_predicate receiver.push_handler.handle(nil, encoded_set), :accepted?
+    end
+    assert_equal({ first.issuer => [first.issuer], second.issuer => [second.issuer, idp] }, told)
+    store = receiver.token_revocation_store
+
+    refute EasySsf.revoked?(store, TokenClaims.new(issuer: idp, subject: "alice-of-first.example")),
+           "the tenant of the first transmitter revoked the tokens of a user of another issuer"
+    assert EasySsf.revoked?(store, TokenClaims.new(issuer: idp, subject: "alice-of-second.example"))
   end
 end

@@ -10,7 +10,8 @@ Ruby building blocks for the OpenID Shared Signals Framework (SSF 1.0) with CAEP
 Events (RFC 9967): a framework independent, thread based **receiver** library, a Rack integration,
 and an in-process test transmitter. The code sits in the authentication path of its users, so
 correctness of verification beats convenience everywhere. Receiver only, no transmitter.
-Apache-2.0. Status: pre-1.0, the version follows the other ports (`VERSION`, `0.9.0.dev`).
+Apache-2.0. Status: pre-1.0, the version follows the other ports (`VERSION`, `0.9.0.dev`), at
+parity with easyssf 0.9.0 for Java.
 
 This is a port of [easyssf for Java](https://github.com/easyssf/easyssf), following the playbook
 of easyssf-go, easyssf-rust, easyssf-dotnet and easyssf-python. The Java code is the reference for
@@ -27,8 +28,8 @@ module. Gems, in dependency order:
 | Gem | Require | Holds | Port of | Depends on |
 |---|---|---|---|---|
 | `easyssf-core` | `easy_ssf` | The vocabulary: `EasySsf::Claims`, SETs (`EventToken`, `SetBuilder`), subjects, `DeliveryMethod`, `StreamConfiguration`, `TransmitterMetadata`, `EventTypes` with aliases, the typed events `EasySsf::Caep`, `Risc`, `Scim`; `easy_ssf/signing` (`EasySsf::Signing`) signs SETs and needs the jwt gem | Python `easyssf-core` | stdlib |
-| `easyssf-receiver` | `easy_ssf/receiver` | The receiver: verification, de-duplication, push and poll, stream management, typed handlers, revocation, session termination, metrics, `ReceiverConfig`, `Transmitter`, `Receiver`; `easy_ssf/rack` mounts the push endpoint and the revocation middleware on any Rack framework | Python `easyssf-receiver` (`asgi` and `wsgi` become `rack`) | core, jwt, faraday |
-| `easyssf-test` | `easy_ssf/testing` | `EasySsf::Testing::TestTransmitter`: signs SETs, serves metadata and JWK Set, issues tokens, emulates stream management and the poll endpoint, in-process through a Faraday adapter; `eventually`, `during`, `ManualClock`, signing helpers | Python `easyssf-test` | core, jwt, faraday |
+| `easyssf-receiver` | `easy_ssf/receiver` | The receiver: verification, de-duplication, push and poll, stream management, typed handlers, revocation, session termination, metrics, `ReceiverConfig`, `Transmitter`, `Receiver`; client authentication at the token endpoint without a secret (`ClientAssertionProvider`, `ClientAssertionSigner`, the `with_...` factories of `ClientCredentialsTokenProvider`; Python's `clientauth`); `easy_ssf/rack` mounts the push endpoints and the revocation middleware on any Rack framework | Python `easyssf-receiver` (`asgi` and `wsgi` become `rack`) | core, jwt, faraday |
+| `easyssf-test` | `easy_ssf/testing` | `EasySsf::Testing::TestTransmitter`: signs SETs, serves metadata and JWK Set, issues tokens (to a client with a secret, `private_key_jwt`, a client assertion or a certificate), emulates stream management and the poll endpoint, in-process through a Faraday adapter, over TLS on a loopback port for mutual TLS (`start_tls`, `new_tls_identity`); `eventually`, `during`, `ManualClock`, signing helpers | Python `easyssf-test` | core, jwt, faraday |
 
 `examples/` holds three applications on Sinatra and Puma, each with a Gemfile of its own that
 takes the gems from their directories, and `examples/keycloak`, the compose setup with the
@@ -64,7 +65,9 @@ bundle exec rake build                        # the gems into pkg/
   raises (`Faraday::ConnectionFailed`, `Faraday::TimeoutError`) or returns `nil` to let the request
   through. That block is what a wrapping transport or `httpx.MockTransport` is in the Python tests.
   A held long poll ends early when `request.options.context[:cancelled]` (a callable) returns
-  true or on `transmitter.release_polls`.
+  true or on `transmitter.release_polls`. The one exception to "no socket": mutual TLS needs a
+  handshake, so those tests serve the transmitter on a loopback port with
+  `transmitter.start_tls(...) { |server| ... }` and call it with `server.client(identity)`.
 - `EasySsf::Testing.shared_key` is one 2048 bit RSA key per process, a `SigningKey` (`key_id`,
   `key` the `OpenSSL::PKey`); `generate_key(bits, key_id)` always makes a fresh key, for SETs the
   receiver must reject.
@@ -161,12 +164,13 @@ bundle exec rake build                        # the gems into pkg/
   library starts and log what they die of.
 - **Interfaces are duck types, documented as modules.** Where Python has a `typing.Protocol`
   (`Verifier`, `JwkSetSource`, `JtiDedupStore`, `TokenRevocationStore`, `PollAckStore`,
-  `SessionTerminator`, `TokenProvider`, `Authorizer`, `Handler`), Ruby has a module of the same
-  name whose methods raise `NotImplementedError` and carry the contract in their comments;
-  implementations `include` it. Code never checks `is_a?(TheProtocol)`; optional capabilities
-  (Python's `runtime_checkable` protocols such as `TokenInvalidator`) are checked with
-  `respond_to?`. Where Python accepts a callable or an object (`as_handler`), accept anything that
-  responds to `call` as well as the object.
+  `SessionTerminator`, `TokenProvider`, `Authorizer`, `Handler`, `PushEndpoint`,
+  `ClientAssertionProvider`, `KnowsIssuer`), Ruby has a module of the same name whose methods
+  raise `NotImplementedError` and carry the contract in their comments; implementations `include`
+  it. Code never checks `is_a?(TheProtocol)`; optional capabilities (Python's `runtime_checkable`
+  protocols such as `TokenInvalidator` and `KnowsIssuer`) are checked with `respond_to?`. Where
+  Python accepts a callable or an object (`as_handler`), accept anything that responds to `call`
+  as well as the object.
 - **Options are keyword-initialized value objects.** Python's frozen dataclasses are `Data.define`
   with defaults in `initialize` (see `StreamStatus` in `stream_status.rb`); mutable dataclasses
   (`Transmitter`, the `ReceiverConfig` tree) are plain classes with `attr_accessor` and a keyword
@@ -184,8 +188,9 @@ bundle exec rake build                        # the gems into pkg/
   `http_response.rb` (Python's `exchange`/`send`; `send` is taken in Ruby): a per-call
   timeout (`request.options.timeout`), the `Authorizer` of the transmitter, which gets the
   `Faraday::Request` and sets headers on it, retries per `RetryOptions` on connection errors
-  (`Faraday::ConnectionFailed`, `Faraday::TimeoutError`) and 408/429/5xx, one more try with a new
-  token after a 401. Faraday does not follow redirects and the receiver follows them by hand
+  (`Faraday::ConnectionFailed`, `Faraday::TimeoutError`) and 408/429/5xx, one more try after a
+  401 when the authorizer responds to `invalidate` and authorizes the request differently
+  afterwards: a token that did not change is not sent twice. Faraday does not follow redirects and the receiver follows them by hand
   through `UriPolicy#check_redirect`; never add the follow-redirects middleware, never
   `raise_error`. Responses are read whatever their status; the receiver's own `HttpResponse`
   (status, headers, body) is what the rest of the code sees. Python's request `extensions` are
@@ -196,7 +201,11 @@ bundle exec rake build                        # the gems into pkg/
   (`JWT::JWK.new(hash).verify_key`). Never `JWT.decode` with claim verification: every claim rule
   and every error code of RFC 8935 is in `JwtVerifier`, because a SET has no `exp`. RSA (RS and PS)
   and EC keys are supported; Ed25519 (`EdDSA`, Python's `OKPKey`) is not yet, the jwt gem needs an
-  extension gem for it. Keys are `OpenSSL::PKey` objects, JWKs are Hashes with String keys.
+  extension gem for it. Keys are `OpenSSL::PKey` objects, JWKs are Hashes with String keys. The
+  private key of a client assertion is read with `EasySsf.load_private_key`, which always gives
+  OpenSSL a password, so that it never asks for one on the terminal; the client certificate of
+  mutual TLS is the one of the `Faraday::Connection` given as `http_client:`, there is no setting
+  for it.
 - **Secrets compare in constant time** (`OpenSSL.secure_compare`, on digests when the lengths may
   differ) and never appear in `inspect` or logs (`client_secret`, `expected_auth_header`, tokens):
   a class that holds one overrides `inspect`.
@@ -213,6 +222,22 @@ bundle exec rake build                        # the gems into pkg/
 - **Strict by default, lenient by configuration.** The receiver rejects what the specification
   forbids and tolerates older drafts or known transmitter quirks only behind an explicit mode
   (`SubjectCompatibilityMode::LEGACY`, `allow-insecure-http`).
+- **A transmitter speaks for its own issuer only.** `EventContext#subject_issuers` are the `iss`
+  of the SET and what `subject-issuers` adds; a handler that acts on users, sessions or tokens
+  checks `subject_issuer?` for a subject that names an issuer and matches within the issuers for
+  one that names none (`EasySsf.subject_matches_within?`). The signature of a SET proves who sent
+  it, not that the sender is responsible for the subject. `SessionTerminator#terminate_sessions`
+  takes the issuers as an argument, as in Go and Python, where Java has a default method: the
+  argument cannot be overlooked, and a terminator that takes the subject only is refused with an
+  `ArgumentError` when it is wrapped (a Proc too, which would drop the argument silently).
+- **The unverified issuer of a SET is not kept anywhere.** A metric tag, a log attribute that
+  becomes a label: only after `Processor#known_issuer` (the optional `knows_issuer?` of a
+  `Verifier`) said it is a transmitter of the receiver; `nil` otherwise.
+- **A push endpoint is a `PushEndpoint`**: `authenticate(header)` before the body is read, then
+  `handle(header, body)`. `PushHandler` is the one for all transmitters,
+  `PushHandler#for_transmitter(issuer)` the one of a single transmitter, and
+  `Receiver#push_endpoints` maps the paths `push.endpoints` asks for to them; `EasySsf::Rack`
+  serves that mapping and nothing else decides which endpoints exist.
 - **Handlers are idempotent** and a SET that any handler fails on is delivered again.
 - Value objects are frozen where nothing mutates them.
 

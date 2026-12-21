@@ -22,8 +22,13 @@ module EasySsf
   #
   # A session event that names a session revokes the tokens of that session; one that only names
   # a user revokes all tokens of that user issued up to the time of the event. A user event (none
-  # by default, +CaepCredentialChange+ for an application whose sessions are cookies) always
-  # revokes all tokens of the user.
+  # by default, +CaepCredentialChange+ or +RiscAccountDisabled+ for instance) is about the user
+  # even if its subject names a session as well: it revokes all tokens of the user issued up to
+  # the time of the event; a subject that only names a session still revokes that.
+  #
+  # Tokens are revoked at the issuer the subject names, else at the transmitter, and only at an
+  # issuer the transmitter is responsible for (EventContext#subject_issuers): an event whose
+  # subject names another issuer is ignored.
   class TokenRevocationHandler
     include Handler
 
@@ -69,7 +74,12 @@ module EasySsf
 
     def revoke(context, event_type, user_event:)
       subject = context.subject_for(event_type)
-      subject = subject.without_session if user_event
+      if user_event
+        # widened to the user where the subject tells one; a subject that only names a session
+        # still revokes that
+        user_subject = subject.without_session
+        subject = user_subject unless user_subject.sub.nil?
+      end
       revoked_at = context.event_timestamp(event_type)
       event = EventTypes.alias_of(event_type)
       transmitter = context.event_token.issuer
@@ -78,10 +88,14 @@ module EasySsf
       opaque_id = subject.opaque_id
       if !session_id.nil?
         issuer = session_issuer(subject) || transmitter
+        return unless subject_issuer?(context, event, issuer)
+
         @store.revoke_session(issuer, session_id)
         log.info { "revoked access tokens of session event=#{event} session=#{session_id} issuer=#{issuer}" }
       elsif !sub.nil?
         issuer = subject.user_identifier&.issuer || transmitter
+        return unless subject_issuer?(context, event, issuer)
+
         @store.revoke_subject(issuer, sub, revoked_at)
         log.info { "revoked access tokens of subject event=#{event} subject=#{sub} issuer=#{issuer}" }
       elsif !opaque_id.nil?
@@ -95,6 +109,19 @@ module EasySsf
             "event=#{event} jti=#{context.event_token.jti}"
         end
       end
+    end
+
+    # Whether the transmitter of the event may revoke tokens of the given issuer: its own, or one
+    # it was given besides. The signature of a SET proves who sent it, not that the sender is
+    # responsible for the subject.
+    def subject_issuer?(context, event, issuer)
+      return true if context.subject_issuer?(issuer)
+
+      log.warn do
+        "event names a subject of an issuer the transmitter is not responsible for, no tokens were revoked " \
+          "event=#{event} jti=#{context.event_token.jti} issuer=#{issuer} transmitter=#{context.event_token.issuer}"
+      end
+      false
     end
 
     # The issuer a session belongs to: of the session identifier, else of the user.

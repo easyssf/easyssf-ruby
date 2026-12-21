@@ -2,7 +2,9 @@
 
 module EasySsf
   # A call to the stream management API of the transmitter failed: the transmitter could not be
-  # called, or answered with an error status.
+  # called, or answered with an error status. The message of a call the transmitter refused ends
+  # with the error code and description of its error document, not with the response body as it
+  # is, which may echo the +authorization_header+ of the push endpoint.
   class StreamError < Error
     # The HTTP status the transmitter answered with, 0 if it did not answer.
     attr_reader :status

@@ -18,8 +18,9 @@ The stack is Sinatra on Puma. The application contains no SSF code apart from
   `EasySsf::Rack.push_app_for(receiver)` at `/ssf/push`, `EasySsf::Rack.health_app(receiver)` at
   `/health`,
 - the session store (`OidcClient::Sessions` in `lib/oidc_client/sessions.rb`), which is the
-  `EasySsf::SessionTerminator` of the receiver: `terminate_sessions(subject)` deletes the sessions
-  whose user `EasySsf.subject_matches?` finds in the subject of the event.
+  `EasySsf::SessionTerminator` of the receiver: `terminate_sessions(subject, issuers)` deletes the
+  sessions whose user `EasySsf.subject_matches_within?` finds in the subject of the event, among
+  the users of the issuers the transmitter is responsible for.
 
 `lib/oidc_client/oidc.rb` is the login, which Spring Security does for the Java example: discovery,
 the authorization code flow with state, nonce and PKCE, the ID token verified with the jwt gem
@@ -98,9 +99,10 @@ the Keycloak session (RP-initiated logout).
 The sessions are server-side: an in-memory store, keyed by a random id in the `SESSION` cookie
 (`HttpOnly`, `SameSite=Lax`), that holds the claims of the ID token the user logged in with. That
 is what makes it possible to end them from outside a request. The receiver calls
-`Sessions#terminate_sessions` with the subject of the event; for a `session-revoked` event of
-Keycloak that is the user (`iss_sub`) and the session (`sid`), and the store deletes the session
-whose ID token has that `sid`. A `credential-change` event ends all sessions of the user.
+`Sessions#terminate_sessions` with the subject of the event and the issuers the transmitter is
+responsible for, here the realm of Keycloak, which issues the ID tokens as well; for a
+`session-revoked` event of Keycloak the subject is the user (`iss_sub`) and the session (`sid`),
+and the store deletes the session whose ID token has that `sid`. A `credential-change` event ends all sessions of the user.
 
 `OidcClient::RevocationCheck` shows the second way, for a session store that cannot be searched
 by user: a Rack middleware that asks the revocation store of the receiver

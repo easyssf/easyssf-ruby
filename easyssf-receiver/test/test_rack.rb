@@ -258,6 +258,68 @@ class RackTest < Minitest::Test
     assert_equal 2, recorder.count
   end
 
+  # an endpoint per transmitter
+
+  # A +rack.input+ that fails the test when it is read. Not behind <tt>Rack::Lint</tt>, which
+  # wraps the input.
+  class Unread
+    def read(*)
+      raise Minitest::Assertion, "the body was read"
+    end
+  end
+
+  def test_push_route_rejects_a_request_without_the_header_before_its_body_is_read
+    transmitter = TestTransmitter.new
+    app = EasySsf::Rack.push_app_for(receiver(push_config(transmitter), transmitter))
+    status, _, body = app.call(
+      { "REQUEST_METHOD" => "POST", "HTTP_AUTHORIZATION" => "Bearer wrong", "rack.input" => Unread.new }
+    )
+
+    assert_equal 401, status
+    assert_equal "authentication_failed", JSON.parse(body.join)["err"]
+  end
+
+  def test_push_router_for_mounts_the_endpoints_the_configuration_asks_for
+    first = TestTransmitter.new(host: "first.example")
+    second = TestTransmitter.new(host: "second.example")
+    config = EasySsf.default_receiver_config
+    config.transmitter_issuer = first.issuer
+    config.expected_audience = AUDIENCE
+    config.push.expected_auth_header = "Bearer first"
+    config.push.endpoints = "both"
+    other = TransmitterConfig.new(transmitter_issuer: second.issuer, expected_audience: AUDIENCE)
+    other.push.expected_auth_header = "Bearer second"
+    config.transmitters = { "second" => other }
+    http_client = EasySsf::Testing.client_for(first, second)
+    receiver = Receiver.new(config, http_client: http_client, logger: quiet)
+    push_app = EasySsf::Rack.push_app_for(receiver)
+
+    assert_instance_of EasySsf::Rack::PushEndpointsApp, push_app
+    client = client_of(mounted(receiver.push_endpoint_path, push_app))
+    of_first = first.set("CaepSessionRevoked", alice(first))
+    of_second = second.set("CaepSessionRevoked", alice(second))
+    post = ->(path, authorization, body) { client.post(path, input: body, "HTTP_AUTHORIZATION" => authorization) }
+
+    assert_equal 202, post.call("/ssf/push", "Bearer second", of_second).status
+    assert_equal 202, post.call("/ssf/push/default", "Bearer first", of_first).status
+    assert_equal 401, post.call("/ssf/push/second", "Bearer first", of_second).status
+    wrong = post.call("/ssf/push/second", "Bearer second", of_first)
+
+    assert_equal 400, wrong.status
+    assert_equal "invalid_issuer", JSON.parse(wrong.body)["err"]
+    assert_equal 404, post.call("/ssf/push/unknown", "Bearer second", of_second).status
+    config.push.endpoints = "per-transmitter"
+    per_transmitter = Receiver.new(config, http_client: http_client, logger: quiet)
+    client = client_of(mounted(per_transmitter.push_endpoint_path, EasySsf::Rack.push_app_for(per_transmitter)))
+
+    assert_equal 404, post.call("/ssf/push", "Bearer first", of_first).status, "no shared endpoint"
+    assert_equal 202, post.call("/ssf/push/default", "Bearer first", of_first).status
+    # served at the root as well, as the paths are those of the whole application
+    at_root = client_of(::Rack::Lint.new(EasySsf::Rack.push_app_for(per_transmitter)))
+
+    assert_equal 202, at_root.post("/ssf/push/second", input: of_second, "HTTP_AUTHORIZATION" => "Bearer second").status
+  end
+
   # +into_response+ of the FastAPI integration is what PushApp does with the response of the
   # push handler
   def test_into_response_sets_the_headers_only_with_a_body

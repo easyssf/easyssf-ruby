@@ -75,9 +75,8 @@ module EasySsf
     # dedup store failed.
     def process(encoded_set, delivery)
       delivery = DeliveryMethod.of(delivery)
-      token = verified(encoded_set, delivery)
+      token, event = verified(encoded_set, delivery)
       issuer = token.issuer
-      event = EventContext.new(token, delivery)
       claim = claim_of(token, issuer, delivery)
       return ProcessingResult.new(outcome: ProcessingOutcome::DUPLICATE, token: token) if claim.nil?
 
@@ -109,35 +108,45 @@ module EasySsf
       ProcessingResult.new(outcome: ProcessingOutcome::HANDLED, token: token)
     end
 
+    # The issuer of a SET that was not verified, for the metrics: anyone who reaches the push
+    # endpoint chooses it, so only the issuer of a transmitter of this receiver is passed on, and
+    # every other SET counts as one of no known transmitter, +nil+. The verifier tells with the
+    # optional +knows_issuer?+ (KnowsIssuer).
+    def known_issuer(encoded_set)
+      unverified = EasySsf.unverified_issuer(encoded_set)
+      return unverified if @verifier.respond_to?(:knows_issuer?) && @verifier.knows_issuer?(unverified)
+
+      nil
+    end
+
     def inspect
       "#<#{self.class.name} verifier=#{@verifier.inspect} handlers=#{handler_count}>"
     end
 
     private
 
-    # The verified SET, counted as unavailable or invalid if it cannot be verified.
+    # The verified SET and its EventContext, counted as unavailable or invalid if it cannot be
+    # verified.
     def verified(encoded_set, delivery)
-      unverified = EasySsf.unverified_issuer(encoded_set)
-      begin
-        verify(encoded_set)
-      rescue TransmitterUnavailableError
-        @metrics.set_received(unverified, delivery, SetOutcome::UNAVAILABLE)
-        raise
-      rescue StandardError
-        @metrics.set_received(unverified, delivery, SetOutcome::INVALID)
-        raise
-      end
+      verify(encoded_set, delivery)
+    rescue TransmitterUnavailableError
+      @metrics.set_received(known_issuer(encoded_set), delivery, SetOutcome::UNAVAILABLE)
+      raise
+    rescue StandardError
+      @metrics.set_received(known_issuer(encoded_set), delivery, SetOutcome::INVALID)
+      raise
     end
 
-    def verify(encoded_set)
+    def verify(encoded_set, delivery)
       token = @verifier.verify(encoded_set)
-      event = EventContext.new(token, DeliveryMethod::PUSH)
+      subject_issuers = @options.subject_issuers&.call(token.issuer)
+      event = EventContext.new(token, delivery, subject_issuers)
       unless @options.stream_verifications.nil?
         check = @options.stream_verifications.call(token.issuer)
         check&.call(event)
       end
       check_critical_subject_members(event)
-      token
+      [token, event]
     end
 
     def check_critical_subject_members(event)

@@ -19,10 +19,13 @@ module EasySsf
   #                                 yet (the stream is not registered), so that the SET is
   #                                 delivered again later, or a RejectedError for SETs that cannot
   #                                 be checked at all.
-  # +accepted_algorithms+:: the JWS algorithms SETs may be signed with, +RS256+ by default; only
-  #                         the SUPPORTED_ALGORITHMS are allowed.
+  # +accepted_algorithms+:: the JWS algorithms SETs may be signed with, the
+  #                         DEFAULT_ACCEPTED_ALGORITHMS by default; only the SUPPORTED_ALGORITHMS
+  #                         are allowed. +ES256+, on a 256-bit elliptic curve, is accepted when
+  #                         listed, with a warning.
   # +min_rsa_key_size+:: the minimum size of RSA signing keys in bits, 0 to accept any. 2048 by
-  #                      default.
+  #                      default; neither SSF 1.0 nor the CAEP Interoperability Profile prescribes
+  #                      a size, set 3072 where the transmitter signs with such a key.
   # +require_type_header+:: whether a SET must have a +typ+ header of <tt>secevent+jwt</tt>
   #                         (RFC 8417, section 2.3).
   # +subject_compatibility+:: how strictly the subject of a SET is validated, a
@@ -33,13 +36,16 @@ module EasySsf
   # +clock_skew+:: how far in the future a SET may be issued according to the local clock, in
   #                seconds; a minute by default.
   # +clock+:: the clock +iat+ is checked against, the system clock by default.
+  # +logger+:: where the verifier warns about accepted algorithms that are being deprecated;
+  #            EasySsf.logger by default.
   VerifierOptions = Data.define(
     :expected_audiences, :expected_audiences_provider, :accepted_algorithms, :min_rsa_key_size,
-    :require_type_header, :subject_compatibility, :clock_skew, :clock
+    :require_type_header, :subject_compatibility, :clock_skew, :clock, :logger
   ) do
-    def initialize(expected_audiences: [], expected_audiences_provider: nil, accepted_algorithms: ["RS256"],
-                   min_rsa_key_size: 2048, require_type_header: true,
-                   subject_compatibility: SubjectCompatibilityMode::STRICT, clock_skew: 60, clock: SYSTEM_CLOCK)
+    def initialize(expected_audiences: [], expected_audiences_provider: nil,
+                   accepted_algorithms: DEFAULT_ACCEPTED_ALGORITHMS, min_rsa_key_size: 2048,
+                   require_type_header: true, subject_compatibility: SubjectCompatibilityMode::STRICT,
+                   clock_skew: 60, clock: SYSTEM_CLOCK, logger: nil)
       super(
         expected_audiences: Array(expected_audiences).dup.freeze,
         expected_audiences_provider: expected_audiences_provider,
@@ -48,12 +54,13 @@ module EasySsf
         require_type_header: require_type_header,
         subject_compatibility: SubjectCompatibilityMode.of(subject_compatibility),
         clock_skew: clock_skew,
-        clock: clock
+        clock: clock,
+        logger: logger
       )
     end
   end
 
-  # The defaults: RS256, 2048 bit keys, +typ+ required, strict subjects, one minute of skew.
+  # The defaults: the DEFAULT_ACCEPTED_ALGORITHMS, 2048 bit keys, +typ+ required, strict subjects, one minute of skew.
   def self.default_verifier_options
     VerifierOptions.new
   end

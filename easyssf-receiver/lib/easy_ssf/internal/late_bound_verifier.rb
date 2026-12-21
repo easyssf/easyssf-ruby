@@ -8,12 +8,19 @@ module EasySsf
     # before anything runs.
     class LateBoundVerifier
       include Verifier
+      include KnowsIssuer
 
       # The verifier the SETs go to, +nil+ until the receiver is assembled.
       attr_accessor :verifier
 
       def initialize
         @verifier = nil
+      end
+
+      # Whether the issuer is one of the bound verifier.
+      def knows_issuer?(issuer)
+        verifier = @verifier
+        !verifier.nil? && verifier.knows_issuer?(issuer)
       end
 
       # Verifies the SET with the bound verifier.

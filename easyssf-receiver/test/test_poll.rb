@@ -2,6 +2,8 @@
 
 require "test_helper"
 require "logger"
+require "stringio"
+require "uri"
 require "easy_ssf/receiver"
 require "easy_ssf/testing"
 
@@ -780,5 +782,266 @@ class PollTest < Minitest::Test
 
     assert_equal 20, options.long_polling_hold
     assert_predicate options, :long_polling?
+  end
+
+  def test_rejected_access_token_is_not_sent_again_when_there_is_no_other
+    transmitter = TestTransmitter.new
+    # a configured token the transmitter no longer accepts; the Authorizers pass an invalidate
+    # on, which a fixed token has no use for
+    stale = Authorizers.new(BearerToken.new(FixedToken.new("stale")))
+    p = Poller.new(transmitter.client, stale, EasySsf.fixed_poll_endpoint(transmitter.poll_url),
+                   processor(transmitter), options: poller_options)
+    before = transmitter.requests
+    raised = assert_raises(PollError) { p.poll_now }
+
+    assert_includes raised.message, "401"
+    assert_equal 1, transmitter.requests - before, "the same token was sent once"
+  end
+
+  def poll_path(transmitter)
+    URI.parse(transmitter.poll_url).path
+  end
+
+  def test_response_that_is_not_a_poll_response_fails_the_poll
+    ['{"sets": []}', '{"sets": "none"}', "{}", "", "   ", "[]", '"sets"', "<html>", '{"sets": null}'].each do |body|
+      transmitter = TestTransmitter.new
+      transmitter.publish_document(poll_path(transmitter), body)
+      p = poller(transmitter, Recorder.new)
+      raised = assert_raises(PollError, body) { p.poll_now }
+
+      assert_includes raised.message, "RFC 8936", body
+      refute_nil p.last_poll_error, body
+      assert_nil p.last_successful_poll_at, "does not look like a successful poll: #{body}"
+    end
+  end
+
+  def test_empty_sets_object_is_a_poll_without_sets
+    transmitter = TestTransmitter.new
+    transmitter.publish_document(poll_path(transmitter), '{"sets": {}}')
+    p = poller(transmitter, Recorder.new)
+
+    assert_equal 0, p.poll_now
+    assert_nil p.last_poll_error
+    refute_nil p.last_successful_poll_at
+  end
+
+  def test_empty_response_counts_as_no_sets_only_where_the_receiver_was_told_so
+    # a sets member that is no object fails the poll in any case
+    ['{"sets": []}', '{"sets": "none"}', "[]"].each do |body|
+      transmitter = TestTransmitter.new
+      transmitter.publish_document(poll_path(transmitter), body)
+      options = poller_options(allow_empty_response: true)
+
+      assert_raises(PollError, body) { poller_with(transmitter, processor(transmitter), options).poll_now }
+    end
+    ["", "{}", '{"moreAvailable": false}'].each do |body|
+      transmitter = TestTransmitter.new
+      transmitter.publish_document(poll_path(transmitter), body)
+      log = StringIO.new
+      options = poller_options(allow_empty_response: true, logger: Logger.new(log))
+      p = poller_with(transmitter, processor(transmitter), options)
+
+      assert_equal 0, p.poll_now, body
+      assert_equal 0, p.poll_now, body
+      assert_nil p.last_poll_error, body
+      assert_equal 1, log.string.scan("RFC 8936").size, "logged once"
+    end
+  end
+
+  def test_allow_empty_response_comes_from_the_configuration
+    assert_equal false, PollerOptions.from_config(PollConfig.new).allow_empty_response # rubocop:disable Minitest/RefuteFalse
+    config = ReceiverConfig.from_hash({ "poll" => { "allow-empty-response" => true } })
+
+    assert_equal true, PollerOptions.from_config(config.poll).allow_empty_response # rubocop:disable Minitest/AssertTruthy
+  end
+
+  def test_acknowledgements_stay_pending_when_the_response_is_not_a_poll_response
+    transmitter = TestTransmitter.new
+    store = InMemoryPollAckStore.new
+    p = poller_with(transmitter, processor(transmitter),
+                    poller_options(ack_store: store, transmitter: transmitter.issuer))
+    store.record(transmitter.issuer, PendingAck.ack("owed"))
+    transmitter.publish_document(poll_path(transmitter), "{}")
+
+    assert_raises(PollError) { p.poll_now }
+    assert_equal 1, store.size(transmitter.issuer), "nothing tells that the transmitter took the acknowledgement"
+    transmitter.remove_document(poll_path(transmitter))
+    p.poll_now
+
+    assert_equal 0, store.size(transmitter.issuer), "sent again"
+  end
+
+  def test_stop_flushes_the_pending_acknowledgements_of_several_batches
+    transmitter = TestTransmitter.new
+    store = InMemoryPollAckStore.new
+    options = default_options(ack_store: store, transmitter: transmitter.issuer, max_ack_batch: 2)
+    p = poller_with(transmitter, processor(transmitter), options)
+    %w[a b c d e].each { |jti| store.record(transmitter.issuer, PendingAck.ack(jti)) }
+    p.stop
+
+    assert_equal 0, store.size(transmitter.issuer)
+    assert_equal 3, transmitter.poll_requests
+  end
+
+  # Fails or ignores what it is told to.
+  class FailingAckStore < EasySsf::InMemoryPollAckStore
+    attr_accessor :fail_size, :fail_record_of
+
+    def initialize(keep_all: false)
+      super()
+      @fail_size = false
+      @keep_all = keep_all
+      @fail_record_of = nil
+    end
+
+    def size(issuer)
+      raise "the database is shutting down" if @fail_size
+
+      super
+    end
+
+    def remove(issuer, jtis)
+      super unless @keep_all
+    end
+
+    def record(issuer, ack)
+      raise "the store fails on this SET" if @fail_record_of == ack.jti
+
+      super
+    end
+  end
+
+  def test_stop_does_not_fail_when_the_ack_store_does
+    transmitter = TestTransmitter.new
+    store = FailingAckStore.new
+    p = poller_with(transmitter, processor(transmitter), poller_options(ack_store: store))
+    p.start
+    eventually(timeout: 2, what: "the first poll") { transmitter.poll_requests >= 1 }
+    store.fail_size = true
+    p.stop
+
+    refute_predicate p, :running?
+  end
+
+  def test_stop_gives_up_flushing_when_the_transmitter_does_not_take_the_acknowledgements
+    transmitter = TestTransmitter.new
+    store = FailingAckStore.new(keep_all: true)
+    p = poller_with(transmitter, processor(transmitter),
+                    default_options(ack_store: store, transmitter: transmitter.issuer))
+    store.record(transmitter.issuer, PendingAck.ack("owed"))
+    started = monotonic
+    p.stop
+
+    assert_equal 1, transmitter.poll_requests
+    assert_operator monotonic - started, :<, 2
+  end
+
+  # Runs the block with another EasySsf::FLUSH_TIME, what +monkeypatch.setattr+ does in the
+  # Python test.
+  def with_flush_time(seconds)
+    original = EasySsf::FLUSH_TIME
+    EasySsf.send(:remove_const, :FLUSH_TIME)
+    EasySsf.const_set(:FLUSH_TIME, seconds)
+    yield
+  ensure
+    EasySsf.send(:remove_const, :FLUSH_TIME)
+    EasySsf.const_set(:FLUSH_TIME, original)
+  end
+
+  # The first half of the Python test cancels the +stop+ of the caller, which a thread cannot do
+  # with a method that is under way; left is the second half: the flush ends by itself when its
+  # time is over, whatever the timeout of a request.
+  def test_requests_of_the_flush_on_stop_are_given_the_time_the_stop_has_left
+    transmitter = TestTransmitter.new
+    store = InMemoryPollAckStore.new
+    timeouts = []
+    # a transmitter that does not answer
+    silent = EasySsf::Testing.client_for do |request|
+      timeouts << request.timeout
+      sleep(request.timeout)
+      raise Faraday::TimeoutError, "never answered"
+    end
+    options = default_options(ack_store: store, transmitter: transmitter.issuer, timeout: 60)
+    p = Poller.new(silent, FixedToken.new(ACCESS_TOKEN), EasySsf.fixed_poll_endpoint(transmitter.poll_url),
+                   processor(transmitter), options: options)
+    store.record(transmitter.issuer, PendingAck.ack("owed"))
+    started = monotonic
+    with_flush_time(0.05) { p.stop }
+
+    assert_operator monotonic - started, :<, 2, "the shutdown was held up"
+    assert_equal 1, timeouts.size
+    assert_operator timeouts.first, :<=, 0.05, "the request was given the time the flush had left"
+    assert_equal 1, store.size(transmitter.issuer), "still owed"
+  end
+
+  def test_long_poll_waits_the_interval_when_no_set_could_be_settled
+    transmitter = TestTransmitter.new
+    transmitter.set_long_poll_hold(10)
+    failing = ->(_context) { raise "the handler is down" }
+    p = poller_with(transmitter, processor(transmitter, failing), default_options(long_polling_hold: 10, interval: 60))
+    # the transmitter returns the SET at once, with every request
+    queue(transmitter)
+    p.start
+    begin
+      eventually(timeout: 2, what: "the first poll") { transmitter.poll_requests == 1 }
+      during(duration: 0.3, what: "no tight loop") { transmitter.poll_requests == 1 }
+
+      assert_nil p.last_poll_error, "a failing handler is expected to recover"
+    ensure
+      p.stop
+    end
+  end
+
+  def test_set_the_ack_store_fails_on_does_not_keep_the_others_from_being_handled
+    transmitter = TestTransmitter.new
+    store = FailingAckStore.new
+    recorder = Recorder.new
+    p = poller_with(transmitter, processor(transmitter, recorder),
+                    poller_options(ack_store: store, transmitter: transmitter.issuer))
+    first = queue(transmitter)
+    second = queue(transmitter)
+    third = queue(transmitter)
+    store.fail_record_of = second
+
+    assert_operator p.poll_now, :>=, 3
+    assert_equal 3, recorder.count
+    assert_includes p.last_poll_error.to_s, second, "the poll succeeded and tells about the SET"
+    refute_nil p.last_successful_poll_at
+    assert_equal [first, third].sort, transmitter.acknowledged_sets.sort
+    # once the store works again the SET is delivered again, skipped as a duplicate and acknowledged
+    store.fail_record_of = nil
+    p.poll_now
+
+    assert_nil p.last_poll_error
+    assert_equal 3, transmitter.acknowledged_sets.size
+    assert_equal 3, recorder.count
+  end
+
+  # Fails to claim the SET with the given jti.
+  class FailingDedupStore < EasySsf::InMemoryJtiDedupStore
+    attr_accessor :jti
+
+    def claim(token)
+      raise "the dedup store fails on this SET" if token.jti == @jti
+
+      super
+    end
+  end
+
+  def test_set_a_store_fails_on_does_not_fail_the_poll_and_shows_in_its_last_error
+    transmitter = TestTransmitter.new
+    store = FailingDedupStore.new(10)
+    recorder = Recorder.new
+    failing = Processor.new(verifier(transmitter), dedup_store: store, options: ProcessorOptions.new(logger: quiet))
+                       .add_handler(recorder)
+    p = poller_with(transmitter, failing, poller_options)
+    first = queue(transmitter)
+    second = queue(transmitter)
+    store.jti = first
+
+    assert_equal 2, p.poll_now
+    assert_equal 1, recorder.count
+    assert_equal [second], transmitter.acknowledged_sets
+    assert_includes p.last_poll_error.to_s, first
   end
 end

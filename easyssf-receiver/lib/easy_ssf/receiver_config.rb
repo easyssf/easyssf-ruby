@@ -159,6 +159,10 @@ module EasySsf
         failures <<
           "#{section}.push.endpoint-path: The path of the push endpoint must start with '/' (value: '#{path}')"
       end
+      if push.push_endpoints.nil?
+        failures <<
+          "#{section}.push.endpoints: must be shared, per-transmitter or both (value: '#{push.endpoints}')"
+      end
       event_aliases.each do |name, uri|
         EventTypes.check_alias(name, uri)
       rescue ArgumentError => e

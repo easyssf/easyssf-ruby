@@ -26,9 +26,17 @@ module EasySsf
   # the +headers+ (a Faraday::Utils::Headers, names are case-insensitive) and the +body+ (a
   # String of the bytes received, at most as large as the call allowed, MAX_RESPONSE_SIZE bytes
   # by default).
+  #
+  # +sent+ are the headers of the request as it was authorized and sent (a Hash), +nil+ for a
+  # response that was not made by EasySsf.send_request. It is no member: it does not count for
+  # equality and never shows in +inspect+, as the headers carry the access token.
   HttpResponse = Data.define(:status, :headers, :body) do
-    def initialize(status:, headers: nil, body: nil)
+    # The headers of the request as it was authorized and sent, +nil+ if not known.
+    attr_reader :sent
+
+    def initialize(status:, headers: nil, body: nil, sent: nil)
       headers = Faraday::Utils::Headers.new.update(headers || {}) unless headers.is_a?(Faraday::Utils::Headers)
+      @sent = sent
       super(status: status, headers: headers, body: body || "")
     end
 
@@ -67,8 +75,9 @@ module EasySsf
       nil
     end
 
-    # Performs one request without following a redirect. Returns the Faraday::Response and the
-    # body: what the adapter streamed, or the body of the response if it does not stream.
+    # Performs one request without following a redirect. Returns the Faraday::Response, the body
+    # (what the adapter streamed, or the body of the response if it does not stream) and the
+    # headers the request was sent with.
     #
     # The URL is sent as it is given: the query is neither decoded nor sorted by Faraday's
     # parameter encoder, and default parameters of the connection are not added.
@@ -77,6 +86,7 @@ module EasySsf
     # EasySsf.send_request.
     def self.perform(client, method, target, headers, body, authorizer, endpoint, limit, deadline, context = nil)
       streamed = nil
+      sent = nil
       on_data = proc do |chunk, _received, env|
         raise Faraday::TimeoutError, "the response of #{target} did not arrive in time" if monotonic > deadline
 
@@ -96,6 +106,7 @@ module EasySsf
         # the marker of the endpoint wins over an entry of the same name
         request.options.context = context.merge(request.options.context) unless context.nil? || context.empty?
         authorizer&.authorize(request)
+        sent = request.headers.to_h
         remaining = deadline - monotonic
         raise Faraday::TimeoutError, "the call to #{target} did not finish in time" unless remaining.positive?
 
@@ -106,7 +117,22 @@ module EasySsf
         end
         options.on_data = on_data
       end
-      [response, streamed || response.body.to_s]
+      [response, streamed || response.body.to_s, sent]
+    end
+
+    # Whether the authorizer now sends other headers than the ones a request was sent with:
+    # whether trying the request again asks the transmitter another question.
+    def self.authorizes_differently?(client, authorizer, method, url, headers, body, endpoint, sent)
+      return true if sent.nil?
+
+      probe = client.build_request(method.to_s.downcase.to_sym) do |request|
+        request.headers.update(headers)
+        request.body = body
+        EasySsf.with_endpoint(request, endpoint)
+      end
+      probe.path = url.to_s
+      authorizer.authorize(probe)
+      probe.headers.to_h != sent
     end
 
     # The +Location+ of a response that redirects, +nil+ if it does not.
@@ -198,12 +224,12 @@ module EasySsf
       target = url.to_s
       followed = 0
       loop do
-        response, data = Internal.perform(client, method, target, headers, body, authorizer, endpoint, limit, deadline,
-                                          context)
+        response, data, sent = Internal.perform(client, method, target, headers, body, authorizer, endpoint, limit,
+                                                deadline, context)
         location = Internal.redirect_location(response)
         if location.nil?
-          return HttpResponse.new(response.status, response.headers,
-                                  Internal.bounded_body(response, data, limit, target))
+          return HttpResponse.new(status: response.status, headers: response.headers,
+                                  body: Internal.bounded_body(response, data, limit, target), sent: sent)
         end
 
         redirected = Internal.resolve_location(target, location)
@@ -242,9 +268,11 @@ module EasySsf
 
     # Calls an endpoint of the transmitter, authorized by +authorizer+, with a JSON body if given
     # (+json_body+, the encoded JSON), tried again per +retry_options+ (a RetryOptions, not at all
-    # if +nil+), and once more with a new token when the transmitter answers 401 and the
-    # authorizer can invalidate its token (TokenInvalidator): the access token expired or was
-    # revoked. The HttpResponse comes back whatever its status. +sleep+ waits between two tries
+    # if +nil+), and once more when the transmitter answers 401 and the authorizer, told to
+    # invalidate its token (TokenInvalidator), authorizes the request differently: the access
+    # token expired or was revoked and there is a new one. An authorizer that has no other token,
+    # a configured one for example, is not asked the same question twice. The HttpResponse comes
+    # back whatever its status. +sleep+ waits between two tries
     # (see EasySsf.retrying): a component that can be stopped passes a wait its +stop+ interrupts.
     # The other arguments are the ones of send_request, +context+ among them.
     #
@@ -262,7 +290,10 @@ module EasySsf
                                           endpoint: endpoint, context: context)
       end
       response = retrying(options, call, sleep: sleep)
-      return retrying(options, call, sleep: sleep) if response.status == 401 && invalidate_token(authorizer)
+      if response.status == 401 && !authorizer.nil? && invalidate_token(authorizer) &&
+         Internal.authorizes_differently?(client, authorizer, method, url, headers, json_body, endpoint, response.sent)
+        return retrying(options, call, sleep: sleep)
+      end
 
       response
     end

@@ -14,6 +14,10 @@ module EasySsf
   # Session events (by default CAEP session-revoked) terminate the session named by the event, or
   # all sessions of its user if it names no session. User events (by default CAEP
   # credential-change) always terminate all sessions of the user.
+  #
+  # Only sessions of users of the issuers the transmitter is responsible for are terminated
+  # (EventContext#subject_issuers): an event whose subject names another issuer is ignored, and
+  # the SessionTerminator is given the issuers for the subjects that name none.
   class SessionTerminationHandler
     include Handler
 
@@ -70,7 +74,18 @@ module EasySsf
         end
         return
       end
-      terminated = @terminator.terminate_sessions(subject)
+      issuer = Internal.issuer_of(subject)
+      unless issuer.nil? || context.subject_issuer?(issuer)
+        # the signature of the SET proves who sent it, not that the sender is responsible for the
+        # subject
+        log.warn do
+          "event names a subject of an issuer the transmitter is not responsible for, no sessions were " \
+            "terminated event=#{event} jti=#{context.event_token.jti} issuer=#{issuer} " \
+            "transmitter=#{context.event_token.issuer}"
+        end
+        return
+      end
+      terminated = @terminator.terminate_sessions(subject, context.subject_issuers)
       log.info do
         "terminated session(s) event=#{event} terminated=#{terminated} subject=#{EasySsf.describe_subject(subject)}"
       end
@@ -105,6 +120,11 @@ module EasySsf
     # A +scim+ identifier (RFC 9967) names a resource of a SCIM service provider, whose
     # identifiers an OpenID Provider may or may not share; it is matched with the
     # DEFAULT_SCIM_ATTRIBUTE_CLAIMS, see subject_matches_with?.
+    #
+    # Most identifiers name no issuer: an email address, a phone number, a session or opaque
+    # identifier and a SCIM resource match a user of any issuer. Where users of several issuers
+    # log in, use subject_matches_within? with the issuers the transmitter of the event is
+    # responsible for.
     def subject_matches?(subject, claims, name: nil)
       subject_matches_with?(subject, claims, name, DEFAULT_SCIM_ATTRIBUTE_CLAIMS)
     end
@@ -115,6 +135,20 @@ module EasySsf
     # +emails+, matches if any of its values (the +value+ of each entry) does. Values compared
     # with the +email+ claim match ignoring case, all others exactly.
     def subject_matches_with?(subject, claims, name, scim_attribute_claims)
+      subject_matches_within?(subject, claims, name: name, scim_attribute_claims: scim_attribute_claims)
+    end
+
+    # subject_matches_with? within the issuers the transmitter of the event is responsible for
+    # (EventContext#subject_issuers, what a SessionTerminator is given): the subject only matches
+    # claims whose +iss+ is one of them, so claims without an +iss+ never match. +nil+ for
+    # +issuers+ matches whatever the issuer; an empty Array matches nothing.
+    # +scim_attribute_claims+ are the DEFAULT_SCIM_ATTRIBUTE_CLAIMS if +nil+.
+    def subject_matches_within?(subject, claims, name: nil, scim_attribute_claims: nil, issuers: nil)
+      scim_attribute_claims = DEFAULT_SCIM_ATTRIBUTE_CLAIMS if scim_attribute_claims.nil?
+      unless issuers.nil?
+        claims_issuer = Internal.claim_string(claims, "iss")
+        return false if claims_issuer.nil? || !issuers.include?(claims_issuer)
+      end
       session_id = Internal.claim_string(claims, "sid")
       user_subject = Internal.claim_string(claims, "sub") || (Claims.blank?(name) ? nil : name)
       session = subject.session
@@ -140,6 +174,12 @@ module EasySsf
   # Private helpers of the receiver, not API.
   module Internal
     class << self
+      # The issuer the subject names: the one of its session or, as a session belongs to its
+      # user, of the user; +nil+ if it names none.
+      def issuer_of(subject)
+        subject.session&.issuer || subject.issuer
+      end
+
       # Whether the identifier of a user matches the claims.
       def matches_user?(user, claims, user_subject, scim_attribute_claims)
         value = user.value

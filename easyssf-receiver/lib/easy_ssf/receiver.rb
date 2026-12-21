@@ -39,6 +39,8 @@ require_relative "noop_metrics"
 require_relative "data_size"
 require_relative "internal/setting"
 require_relative "internal/config_section"
+require_relative "private_key_jwt_config"
+require_relative "client_assertion_config"
 require_relative "o_auth2_config"
 require_relative "stream_config"
 require_relative "rate_limit_config"
@@ -71,6 +73,10 @@ require_relative "http_response"
 require_relative "token_provider"
 require_relative "fixed_token"
 require_relative "no_token"
+require_relative "client_assertion_provider"
+require_relative "client_assertion_provider_func"
+require_relative "file_client_assertion_provider"
+require_relative "client_assertion_signer"
 require_relative "client_credentials_options"
 require_relative "client_credentials_token_provider"
 require_relative "metadata_resolver"
@@ -83,6 +89,7 @@ require_relative "jwk_set_source"
 require_relative "static_jwk_set"
 require_relative "http_jwk_set_source"
 require_relative "verifier"
+require_relative "knows_issuer"
 require_relative "verifier_options"
 require_relative "jwt_verifier"
 require_relative "issuer_routing_verifier"
@@ -91,6 +98,7 @@ require_relative "processing_result"
 require_relative "processor_options"
 require_relative "processor"
 require_relative "push_response"
+require_relative "push_endpoint"
 require_relative "push_handler"
 require_relative "stream_error"
 require_relative "issuer_mismatch_error"
@@ -180,8 +188,10 @@ module EasySsf
     # The Processor every SET goes through, for a framework without an adapter, or to process
     # SETs received another way.
     attr_reader :processor
-    # The push endpoint, a PushHandler; mount it at #push_endpoint_path with
-    # EasySsf::Rack.push_app_for.
+    # The push endpoint for all transmitters, a PushHandler; mount it at #push_endpoint_path with
+    # EasySsf::Rack.push_app. It is there whatever <tt>easyssf.receiver.push.endpoints</tt> says:
+    # #push_endpoints are the endpoints that setting asks for, which EasySsf::Rack.push_app_for
+    # serves.
     attr_reader :push_handler
     # The store the session-revoked events fill, a TokenRevocationStore. Give it to
     # EasySsf::Rack::RevocationMiddleware.
@@ -229,7 +239,13 @@ module EasySsf
     # +session_terminator+:: ends the server-side sessions of the application when a session event
     #                        arrives, see SessionTerminationHandler and
     #                        <tt>easyssf.receiver.session-termination</tt>; a SessionTerminator or
-    #                        anything that responds to +call+.
+    #                        anything that responds to +call+ and takes the subject and the
+    #                        issuers the transmitter is responsible for.
+    # +client_assertion_provider+:: provides the JWT the receiver authenticates with at the token
+    #                               endpoint, for a transmitter with
+    #                               <tt>oauth2.client-authentication-method = client-assertion</tt>
+    #                               and no <tt>oauth2.client-assertion.file</tt>; a
+    #                               ClientAssertionProvider or anything that responds to +call+.
     # +transmitter_customizers+:: replace parts of any Transmitter before the receiver is
     #                             assembled, for example the +keys+ of the one named +okta+:
     #                             callables that are given the Transmitter, every one, the default
@@ -240,8 +256,8 @@ module EasySsf
     # configuration is invalid, with every failure, or if two transmitters have the same issuer
     # after the customizers ran.
     def initialize(config, handlers: [], http_client: nil, clock: nil, metrics: nil, dedup_store: nil,
-                   revocation_store: nil, poll_ack_store: nil, session_terminator: nil, transmitter_customizers: [],
-                   logger: nil)
+                   revocation_store: nil, poll_ack_store: nil, session_terminator: nil,
+                   client_assertion_provider: nil, transmitter_customizers: [], logger: nil)
       raise ReceiverDisabledError unless config.enabled
 
       config.validate
@@ -256,6 +272,7 @@ module EasySsf
       @logger = logger.nil? ? EasySsf.logger : logger
       @clock = clock.nil? ? SYSTEM_CLOCK : clock
       @metrics = metrics.nil? ? NoopMetrics.new : metrics
+      @assertions = client_assertion_provider
       connect(http_client)
       # start, stop and close exclude each other; never held by a thread of a transmitter
       @lifecycle = Mutex.new
@@ -316,6 +333,43 @@ module EasySsf
     def name_of(issuer)
       transmitter = @by_issuer[issuer]
       transmitter.nil? ? issuer : transmitter.name
+    end
+
+    # The push endpoint of the transmitter with the given name alone (a PushEndpoint), +nil+ if
+    # there is no such transmitter or it does not deliver by push: it accepts only the SETs and
+    # the +Authorization+ header of that transmitter, and checks the header before the body is
+    # read. #push_endpoints has it at #push_endpoint_path followed by the name.
+    def push_handler_for(name)
+      transmitter = transmitter(name)
+      return nil if transmitter.nil? || !transmitter.poller.nil?
+
+      @push_handler.for_transmitter(transmitter.issuer)
+    end
+
+    # The push endpoints <tt>easyssf.receiver.push.endpoints</tt> asks for, by their path (a
+    # Hash of PushEndpoint): with +shared+, the default, the endpoint for all transmitters at
+    # #push_endpoint_path; with +per-transmitter+, an endpoint for every transmitter that delivers
+    # by push at #push_endpoint_path followed by its name, <tt>/ssf/push/default</tt> and
+    # <tt>/ssf/push/<name></tt>; with +both+, all of them. Serve them with
+    # EasySsf::Rack.push_endpoints_app, which answers any other path with 404, or mount each with
+    # the router of a framework.
+    #
+    # The endpoint of a transmitter checks the +expected-auth-header+ of that transmitter before
+    # it reads the body, which the shared endpoint of a receiver with several transmitters cannot,
+    # and rejects a valid SET of another transmitter of the receiver with +invalid_issuer+.
+    def push_endpoints
+      mode = @config.push.push_endpoints
+      shared = @config.push.endpoint_path
+      endpoints = {}
+      endpoints[shared] = @push_handler unless mode == PUSH_ENDPOINTS_PER_TRANSMITTER
+      unless mode == PUSH_ENDPOINTS_SHARED
+        below = "#{shared.sub(%r{/+\z}, "")}/"
+        @transmitters.each do |transmitter|
+          endpoint = push_handler_for(transmitter.name)
+          endpoints[below + transmitter.name] = endpoint unless endpoint.nil?
+        end
+      end
+      endpoints
     end
 
     # Where #push_handler should be mounted, <tt>easyssf.receiver.push.endpoint-path</tt>.
@@ -442,6 +496,7 @@ module EasySsf
                     metrics: @metrics, logger: @logger, stream_verifications: method(:stream_verification_of),
                     understood_subject_members: Internal.non_empty(@config.understood_subject_members),
                     critical_subject_members: method(:critical_subject_members_of),
+                    subject_issuers: method(:subject_issuers_of),
                     # a handler may run longer than the lease: the claim is renewed meanwhile
                     claim_renewal: dedup.enabled ? dedup.lease / 3.0 : nil
                   )
@@ -470,7 +525,7 @@ module EasySsf
     def build_transmitters(customizers)
       assembly = Internal::TransmitterAssembly.new(
         config: @config, client: @http_client, processor: @processor, acks: @poll_ack_store, clock: @clock,
-        metrics: @metrics, logger: @logger
+        metrics: @metrics, logger: @logger, assertions: @assertions
       )
       all = @config.all_transmitters
       section = "#{CONFIGURATION_SECTION}.transmitters"
@@ -493,6 +548,11 @@ module EasySsf
     def critical_subject_members_of(issuer)
       transmitter = @by_issuer[issuer]
       transmitter.nil? ? [] : transmitter.critical_subject_members
+    end
+
+    def subject_issuers_of(issuer)
+      transmitter = @by_issuer[issuer]
+      transmitter.nil? ? [] : transmitter.subject_issuers
     end
 
     def stream_verification_of(issuer)

@@ -21,9 +21,17 @@ module EasySsf
   #   use EasySsf::Rack::RevocationMiddleware, store: receiver.token_revocation_store, extract: token_claims
   #   run MyApp
   module Rack
-    # A Rack application serving the push endpoint with the given PushHandler, see PushApp.
+    # A Rack application serving a push endpoint, see PushApp: the one for all transmitters
+    # (<tt>receiver.push_handler</tt>) or the one of a single transmitter
+    # (<tt>receiver.push_handler_for(name)</tt>).
     def self.push_app(push_handler)
       PushApp.new(push_handler)
+    end
+
+    # A Rack application serving several push endpoints by the path of the request, see
+    # PushEndpointsApp; +endpoints+ is what Receiver#push_endpoints gives.
+    def self.push_endpoints_app(endpoints)
+      PushEndpointsApp.new(endpoints)
     end
 
     # Where the push endpoint is mounted by default, <tt>easyssf.receiver.push.endpoint-path</tt>.
@@ -33,19 +41,29 @@ module EasySsf
     DEFAULT_HEALTH_PATH = "/health"
 
     class << self
-      # The push endpoint of a configured Receiver as a Rack application (a PushApp), to be
-      # mounted at Receiver#push_endpoint_path (<tt>easyssf.receiver.push.endpoint-path</tt>,
-      # <tt>/ssf/push</tt> by default); the one endpoint serves every configured transmitter, the
-      # issuer of a SET tells which. The transmitter authenticates with its +Authorization+ header
-      # and the SET with its signature, so the route belongs outside the authentication of the
-      # application. The +push_router_for+ of the Python port.
+      # The push endpoints of a configured Receiver as a Rack application, to be mounted at
+      # Receiver#push_endpoint_path (<tt>easyssf.receiver.push.endpoint-path</tt>,
+      # <tt>/ssf/push</tt> by default): the ones <tt>easyssf.receiver.push.endpoints</tt> asks for
+      # (Receiver#push_endpoints). By default that is the one endpoint that serves every
+      # configured transmitter, the issuer of a SET tells which (a PushApp, whatever the path of
+      # the request). With +per-transmitter+ it is an endpoint for every transmitter that delivers
+      # by push at that path followed by its name, <tt>/ssf/push/default</tt> and
+      # <tt>/ssf/push/<name></tt>, with +both+ all of them (a PushEndpointsApp); a name that is
+      # not the one of a transmitter that pushes is answered with 404. The transmitter
+      # authenticates with its +Authorization+ header and the SET with its signature, so the route
+      # belongs outside the authentication of the application. The +push_router_for+ of the Python
+      # port.
       #
       #   map(receiver.push_endpoint_path) { run EasySsf::Rack.push_app_for(receiver) }      # config.ru
       #   mount EasySsf::Rack.push_app_for(receiver), at: receiver.push_endpoint_path        # Rails routes
       def push_app_for(receiver)
-        path = receiver.push_endpoint_path
-        receiver.logger.info { "Receiving SSF security events path=#{path}" }
-        PushApp.new(receiver.push_handler)
+        endpoints = receiver.push_endpoints
+        endpoints.each_key { |path| receiver.logger.info { "Receiving SSF security events path=#{path}" } }
+        if receiver.config.push.push_endpoints == PUSH_ENDPOINTS_SHARED
+          PushApp.new(receiver.push_handler)
+        else
+          PushEndpointsApp.new(endpoints)
+        end
       end
 
       # A Rack application serving the health of the Receiver, see HealthApp.
@@ -147,5 +165,6 @@ module EasySsf
 end
 
 require_relative "rack/push_app"
+require_relative "rack/push_endpoints_app"
 require_relative "rack/revocation_middleware"
 require_relative "rack/health_app"

@@ -413,4 +413,150 @@ class PushTest < Minitest::Test
 
   # +test_asgi_app_acknowledges_lifespan_events+ of the Python port has no counterpart: Rack has
   # no lifespan protocol and no connection types other than HTTP requests.
+
+  # the header before the body, and an endpoint per transmitter
+
+  # A +rack.input+ that fails the test when it is read.
+  class Unread
+    def read(*)
+      raise Minitest::Assertion, "the body was read"
+    end
+  end
+
+  # The status a Rack app answers a POST with; the body fails the test when it is read unless
+  # one is given.
+  def rack_post(app, path, authorization, body = nil, script_name: "")
+    env = { "REQUEST_METHOD" => "POST", "SCRIPT_NAME" => script_name, "PATH_INFO" => path,
+            "rack.input" => body.nil? ? Unread.new : StringIO.new(body) }
+    env["HTTP_AUTHORIZATION"] = authorization unless authorization.nil?
+    app.call(env).first
+  end
+
+  # +test_rejects_transmitter_that_does_not_authenticate_before_the_body_is_read+ of the Python
+  # port, with the Rack application for its ASGI and WSGI applications.
+  def test_rejects_transmitter_that_does_not_authenticate_before_the_body_is_read
+    transmitter = TestTransmitter.new
+    recorder = Recorder.new
+    handler = push_handler(transmitter, recorder)
+    response = handler.authenticate("Bearer wrong")
+
+    assert_equal 401, response&.status
+    refute_nil handler.authenticate(nil)
+    assert_nil handler.authenticate(SECRET), "the expected header"
+    assert_equal 401, rack_post(EasySsf::Rack.push_app(handler), "/ssf/push", "Bearer wrong")
+    assert_equal 0, recorder.count
+  end
+
+  def test_leaves_the_header_that_depends_on_the_issuer_to_the_handling_of_the_set
+    transmitter = TestTransmitter.new
+    handler = PushHandler.by_issuer(processor(transmitter, Recorder.new, options: quiet), ->(_issuer) { "Bearer mine" })
+    # the expected header depends on the issuer of the SET, which is in the body
+    assert_nil handler.authenticate("")
+    assert_nil handler.authenticate("Bearer other")
+    encoded_set = transmitter.set("CaepSessionRevoked", alice(transmitter))
+
+    assert_equal 401, handler.handle("Bearer other", encoded_set).status
+    assert_equal 202, handler.handle("Bearer mine", encoded_set).status, "checked with the SET"
+  end
+
+  def test_unauthenticated_set_with_a_made_up_issuer_counts_for_no_transmitter
+    transmitter = TestTransmitter.new
+    metrics = RecordingMetrics.new
+    handler = PushHandler.by_issuer(processor(transmitter, options: quiet(metrics: metrics)), ->(_) { "Bearer mine" })
+    claims = transmitter.set_claims("CaepSessionRevoked", alice(transmitter))
+    claims["iss"] = "https://made-up.example"
+
+    assert_equal 401, handler.handle("Bearer other", transmitter.sign_set(claims)).status
+    # no transmitter is nil here, "" in the Python port
+    assert_equal [nil, DeliveryMethod::PUSH, SetOutcome::UNAUTHENTICATED], metrics.sets.last
+  end
+
+  # A handler for two transmitters, each with a header of its own.
+  def per_transmitter(recorder)
+    first = TestTransmitter.new(host: "first.example")
+    second = TestTransmitter.new(host: "second.example")
+    routing = IssuerRoutingVerifier.new({ first.issuer => verifier(first), second.issuer => verifier(second) })
+    headers = { first.issuer => "Bearer first", second.issuer => "Bearer second" }
+    p = Processor.new(routing, options: quiet).add_handler(recorder)
+    [first, second, PushHandler.by_issuer(p, ->(issuer) { headers[issuer] })]
+  end
+
+  def test_endpoint_of_a_transmitter_rejects_the_set_of_another_transmitter
+    recorder = Recorder.new
+    first, second, handler = per_transmitter(recorder)
+    # a valid SET of the second transmitter, at the endpoint and with the header of the first
+    encoded_set = second.set("CaepSessionRevoked", alice(second))
+    response = handler.handle_for(first.issuer, "Bearer first", encoded_set)
+
+    assert_equal 400, response.status
+    assert_equal "invalid_issuer", error_code(response)
+    assert_equal 0, recorder.count
+    # nor with the header of the second
+    assert_equal 401, handler.handle_for(first.issuer, "Bearer second", encoded_set).status
+  end
+
+  def test_endpoint_of_a_transmitter_rejects_what_is_no_set
+    first, _, handler = per_transmitter(Recorder.new)
+    response = handler.handle_for(first.issuer, "Bearer first", "garbage".b)
+
+    assert_equal 400, response.status
+    assert_equal "invalid_request", error_code(response)
+    assert_equal 413, handler.handle_for(first.issuer, "Bearer first", "a" * (MAX_SET_SIZE + 1)).status
+    assert_equal 400, handler.handle_for(first.issuer, "Bearer first", "\xff\xfe".b).status
+  end
+
+  def test_endpoint_of_a_transmitter_accepts_and_handles_its_set
+    recorder = Recorder.new
+    first, _, handler = per_transmitter(recorder)
+    encoded_set = first.set("CaepSessionRevoked", alice(first))
+    response = handler.handle_for(first.issuer, "Bearer first", encoded_set)
+
+    assert_predicate response, :accepted?
+    assert_equal 1, recorder.count
+  end
+
+  def test_endpoint_of_a_transmitter_checks_its_header_before_the_body_is_read
+    recorder = Recorder.new
+    first, second, handler = per_transmitter(recorder)
+
+    assert_equal 401, handler.authenticate_for(first.issuer, "Bearer second")&.status
+    assert_nil handler.authenticate_for(first.issuer, "Bearer first")
+    assert_nil handler.authenticate_for(second.issuer, "Bearer second"), "its own header"
+    endpoint = handler.for_transmitter(first.issuer)
+
+    assert_kind_of EasySsf::PushEndpoint, endpoint
+    assert_includes endpoint.inspect, first.issuer
+    assert_equal 401, rack_post(EasySsf::Rack.push_app(endpoint), "/ssf/push/first", "Bearer second")
+    body = first.set("CaepSessionRevoked", alice(first))
+
+    assert_equal 202, rack_post(EasySsf::Rack.push_app(endpoint), "/ssf/push/first", "Bearer first", body)
+    assert_equal 1, recorder.count
+  end
+
+  # +test_serves_several_endpoints_by_path_over_asgi+ and +..._over_wsgi+ of the Python port;
+  # every request of the client goes through <tt>Rack::Lint</tt>.
+  def test_serves_several_endpoints_by_path_over_rack
+    recorder = Recorder.new
+    first, second, handler = per_transmitter(recorder)
+    endpoints = { "/ssf/push" => handler, "/ssf/push/second" => handler.for_transmitter(second.issuer) }
+    app = EasySsf::Rack.push_endpoints_app(endpoints)
+
+    assert_equal ["/ssf/push", "/ssf/push/second"], app.paths
+    client = ::Rack::MockRequest.new(::Rack::Lint.new(app))
+    of_first = first.set("CaepSessionRevoked", alice(first))
+    of_second = second.set("CaepSessionRevoked", alice(second))
+    second_header = { "HTTP_AUTHORIZATION" => "Bearer second" }
+
+    assert_equal 202, client.post("/ssf/push", input: of_first, "HTTP_AUTHORIZATION" => "Bearer first").status
+    assert_equal 202, client.post("/ssf/push/second", input: of_second, **second_header).status
+    assert_equal 404, client.post("/ssf/push/first", input: of_first, **second_header).status
+    assert_equal 404, client.post("/ssf/push/", input: of_first, **second_header).status
+    assert_equal 405, client.get("/ssf/push/second").status
+    assert_equal 2, recorder.count
+    # mounted at the endpoint path: the mount point is in SCRIPT_NAME
+    assert_equal 404, rack_post(app, "/second", "Bearer first")
+    assert_equal 401, rack_post(app, "/second", nil, script_name: "/ssf/push"),
+                 "found below the mount point, and the header checked first"
+    assert_equal 404, rack_post(app, "/second", "Bearer second", script_name: "/other")
+  end
 end

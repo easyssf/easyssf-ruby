@@ -299,7 +299,10 @@ module EasySsf
       streams = client.streams
       streams.each do |existing|
         next unless EasySsf.has_desired_delivery?(existing, desired)
-        return [existing, "Using existing", false] if EasySsf.has_desired_events?(existing, desired)
+        if EasySsf.has_desired_events?(existing, desired) &&
+           EasySsf.has_desired_authorization_header?(existing, desired)
+          return [existing, "Using existing", false]
+        end
 
         return [client.update_stream(existing.stream_id, EasySsf.changes_for(desired)), "Updated", false]
       end
@@ -344,12 +347,31 @@ module EasySsf
       stream.delivery_endpoint_url == desired.delivery_endpoint_url
     end
 
+    # Whether the transmitter is known to send the +Authorization+ header the receiver expects
+    # with a push (SSF 1.0, section 8.1.1, +authorization_header+ of the delivery). A transmitter
+    # that does not return the header, as it is a secret, leaves that open: the delivery is sent
+    # again then, a header that was changed since the stream was created would otherwise never
+    # reach the transmitter and every push would be answered with 401.
+    def has_desired_authorization_header?(stream, desired)
+      want = Internal.delivery_authorization_header(desired)
+      want.nil? || want == Internal.delivery_authorization_header(stream)
+    end
+
     # The members of a stream to update so that it matches the desired configuration (a Hash):
     # the delivery, the requested events and, if any, the description.
     def changes_for(desired)
       changes = { "delivery" => desired.claims["delivery"], "events_requested" => desired.events_requested.dup }
       changes["description"] = desired.description unless Claims.blank?(desired.description)
       changes
+    end
+  end
+
+  # Helpers of the receiver, not API.
+  module Internal
+    # The +authorization_header+ of the delivery of a stream, +nil+ if it has none.
+    def self.delivery_authorization_header(stream)
+      header = Claims.object_member(stream.claims, "delivery")&.[]("authorization_header")
+      header.is_a?(String) && !header.empty? ? header : nil
     end
   end
 end

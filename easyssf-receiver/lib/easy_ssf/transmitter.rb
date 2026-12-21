@@ -54,10 +54,17 @@ module EasySsf
     # The +Authorization+ header the transmitter has to send to the push endpoint, +nil+ if none
     # is expected.
     attr_accessor :push_authorization_header
+    # The issuers the transmitter is responsible for besides its own (an Array); its events take
+    # effect on the users, sessions and tokens of its own issuer and these only, see
+    # EventContext#subject_issuers. An identity provider is responsible for its own users; a
+    # transmitter that is a service of its own, next to the identity provider that issues the
+    # tokens, is given the issuer of that.
+    attr_accessor :subject_issuers
 
     def initialize(name: DEFAULT_TRANSMITTER_NAME, issuer: nil, config: nil, metadata: nil, keys: nil,
                    verifier: nil, tokens: nil, authorizer: nil, stream_client: nil, stream: nil, verification: nil,
-                   registrar: nil, poller: nil, auto_start_polling: false, push_authorization_header: nil)
+                   registrar: nil, poller: nil, auto_start_polling: false, push_authorization_header: nil,
+                   subject_issuers: nil)
       @name = name
       @issuer = issuer
       @config = config || TransmitterConfig.new
@@ -73,6 +80,7 @@ module EasySsf
       @poller = poller
       @auto_start_polling = auto_start_polling
       @push_authorization_header = push_authorization_header
+      @subject_issuers = subject_issuers.nil? ? [] : subject_issuers
     end
 
     # The name and issuer.
@@ -100,10 +108,14 @@ module EasySsf
       nil
     end
 
-    # Stops the background work and sends the acknowledgements the poller owes.
+    # Stops the background work and sends the acknowledgements the poller owes. The registrar is
+    # stopped whatever the poller did; a failure of the poller is raised after.
     def stop
-      @poller&.stop
-      @registrar&.stop
+      begin
+        @poller&.stop
+      ensure
+        @registrar&.stop
+      end
       nil
     end
 

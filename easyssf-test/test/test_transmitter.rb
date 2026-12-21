@@ -136,10 +136,12 @@ class TestTransmitterTest < Minitest::Test
     wrong_secret = post(transmitter.token_url, form: CLIENT_CREDENTIALS, basic: [CLIENT_ID, "nope"])
 
     assert_equal 401, wrong_secret.status
-    assert_equal({ "error" => "invalid_client" }, json(wrong_secret))
+    assert_equal({ "error" => "invalid_client", "error_description" => "The client secret is missing or wrong" },
+                 json(wrong_secret))
     wrong_grant = post(transmitter.token_url, form: { "grant_type" => "password" }, basic: CREDENTIALS)
 
-    assert_equal 401, wrong_grant.status
+    assert_equal 400, wrong_grant.status
+    assert_equal({ "error" => "unsupported_grant_type" }, json(wrong_grant))
     assert_equal 401, post(transmitter.token_url, form: CLIENT_CREDENTIALS).status
     garbage = post(transmitter.token_url, form: CLIENT_CREDENTIALS, headers: { "Authorization" => "Basic %%%" })
 
@@ -673,6 +675,55 @@ class TestTransmitterTest < Minitest::Test
     assert_equal 200, post(transmitter.poll_url, json: {}, headers: AUTH).status
     assert_equal transmitter.issuer, transmitter.add_stream({})["iss"]
     assert_equal 200, get(transmitter.jwks_url).status
+  end
+
+  # -- 0.9.0: the push authorization header and keys of any type -------------------------------------
+
+  def test_keeps_the_push_authorization_header_to_itself
+    streams = "#{transmitter.issuer}/ssf/streams"
+    delivery = { "method" => PUSH_URI, "endpoint_url" => "https://receiver.example/ssf/push" }
+    created = json(
+      post(streams, json: { "delivery" => delivery.merge("authorization_header" => "Bearer one") }, headers: AUTH)
+    )
+    stream_id = created["stream_id"]
+
+    refute created["delivery"].key?("authorization_header")
+    assert_equal "Bearer one", transmitter.push_authorization_header(stream_id)
+    assert_nil transmitter.push_authorization_header("other")
+    read = json(get(streams, params: { "stream_id" => stream_id }, headers: AUTH))
+
+    refute read["delivery"].key?("authorization_header")
+    # an update without the header leaves the one the transmitter has
+    call(:patch, streams, json: { "stream_id" => stream_id, "description" => "renamed" }, headers: AUTH)
+
+    assert_equal "Bearer one", transmitter.push_authorization_header(stream_id)
+    patched = json(
+      call(:patch, streams, headers: AUTH, json: {
+             "stream_id" => stream_id, "delivery" => delivery.merge("authorization_header" => "Bearer two")
+           })
+    )
+
+    refute patched["delivery"].key?("authorization_header")
+    assert_equal "Bearer two", transmitter.push_authorization_header(stream_id)
+    transmitter.reset
+
+    assert_nil transmitter.push_authorization_header(stream_id)
+  end
+
+  # An OpenSSL::PKey has no key id: it is published without one, and with the one of a SigningKey.
+  def test_publishes_keys_of_any_type_as_the_jwk_set
+    ec_key = T::SigningKey.new("ec-key", OpenSSL::PKey::EC.generate("secp384r1"))
+    jwk = { "kty" => "OKP", "crv" => "Ed25519", "x" => "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo", "kid" => "okp" }
+    transmitter.publish_jwks(ec_key, jwk, T.shared_key, OpenSSL::PKey::EC.generate("prime256v1"))
+    keys = json(get(transmitter.jwks_url))["keys"]
+
+    assert_equal(["ec-key", "okp", "test-key", nil], keys.map { |key| key["kid"] })
+    assert_equal %w[EC P-384], keys[0].values_at("kty", "crv")
+    assert_equal %w[EC P-256], keys[3].values_at("kty", "crv")
+    assert(keys.none? { |key| key.key?("d") })
+    transmitter.publish_jwks
+
+    assert_equal({ "keys" => [] }, json(get(transmitter.jwks_url)))
   end
 
   # Ruby only: the test thread and the threads of a receiver use the transmitter at once.

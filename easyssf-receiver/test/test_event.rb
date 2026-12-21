@@ -332,4 +332,27 @@ class EventTest < Minitest::Test
                  "transmitter-issuer: must be set\n  poll.interval: must be positive",
                  error.message
   end
+
+  # SsfEventContextTests: the issuers a transmitter is responsible for
+
+  def test_transmitter_is_responsible_for_its_own_issuer_and_those_it_was_given
+    idp = "https://idp.example"
+    token = EasySsf::EventToken.from_claims(
+      { "jti" => "1", "iss" => "https://t.example", "iat" => 1, "events" => { "e" => {} } }
+    )
+
+    refute_nil token
+    own = EasySsf::EventContext.new(token, EasySsf::DeliveryMethod::PUSH)
+
+    assert_equal ["https://t.example"], own.subject_issuers
+    given = EasySsf::EventContext.new(token, EasySsf::DeliveryMethod::PUSH,
+                                      [idp, " ", "", nil, "https://t.example", idp])
+
+    assert_equal ["https://t.example", idp], given.subject_issuers
+    assert_predicate given.subject_issuers, :frozen?
+    assert given.subject_issuer?(idp)
+    refute own.subject_issuer?(idp)
+    refute own.subject_issuer?("")
+    refute own.subject_issuer?(nil)
+  end
 end

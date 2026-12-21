@@ -26,7 +26,14 @@ module EasySsf
   #                       how long the transmitter holds a request, part of the agreement with it
   #                       (section 2.2); the request waits that long plus LONG_POLL_MARGIN for the
   #                       response. Zero, the default, is short polling.
-  # +flush_on_stop+:: whether Poller#stop sends the pending acknowledgements with a last request,
+  # +allow_empty_response+:: whether an empty body and a JSON object without +sets+ count as a
+  #                          poll response without SETs. A poll response is a JSON object with a
+  #                          +sets+ member, which is an empty JSON object if there are no SETs
+  #                          (RFC 8936, section 2.3); any other answer fails the poll, which this
+  #                          relaxes for a transmitter that answers a poll without SETs that way,
+  #                          against the RFC. A +sets+ member that is not a JSON object fails the
+  #                          poll all the same. +false+ by default.
+  # +flush_on_stop+:: whether Poller#stop sends the pending acknowledgements with last requests,
   #                   so that the transmitter does not deliver the SETs again after a restart;
   #                   +true+ by default.
   # +max_events+:: the maximum number of SETs fetched with one request, 100 by default.
@@ -45,24 +52,25 @@ module EasySsf
   # +logger+:: where the poller logs; EasySsf.logger if +nil+.
   PollerOptions = Data.define(
     :ack_store, :policy, :max_ack_batch, :metrics, :interval, :initial_delay, :endpoint_retry, :long_polling_hold,
-    :flush_on_stop, :max_events, :transmitter, :rate_limit_fallback, :max_pause, :timeout, :max_response_size,
-    :clock, :logger
+    :allow_empty_response, :flush_on_stop, :max_events, :transmitter, :rate_limit_fallback, :max_pause, :timeout,
+    :max_response_size, :clock, :logger
   ) do
     # The options of a PollConfig: the interval, the initial delay, the SETs per request, the
-    # long polling hold if long polling is on, and the rate limit fallback and maximum pause. The
-    # rest keeps its default.
+    # long polling hold if long polling is on, whether an empty response is allowed, and the rate
+    # limit fallback and maximum pause. The rest keeps its default.
     def self.from_config(config)
       new(
         interval: config.interval, initial_delay: config.initial_delay, max_events: config.max_events,
         long_polling_hold: config.long_polling ? config.long_polling_hold : 0,
+        allow_empty_response: config.allow_empty_response,
         rate_limit_fallback: config.rate_limit.fallback_backoff, max_pause: config.rate_limit.max_backoff
       )
     end
 
     def initialize(ack_store: nil, policy: nil, max_ack_batch: 1000, metrics: nil, interval: 30, initial_delay: 0,
-                   endpoint_retry: 1, long_polling_hold: 0, flush_on_stop: true, max_events: 100, transmitter: nil,
-                   rate_limit_fallback: 0, max_pause: 300, timeout: nil, max_response_size: nil, clock: nil,
-                   logger: nil)
+                   endpoint_retry: 1, long_polling_hold: 0, allow_empty_response: false, flush_on_stop: true,
+                   max_events: 100, transmitter: nil, rate_limit_fallback: 0, max_pause: 300, timeout: nil,
+                   max_response_size: nil, clock: nil, logger: nil)
       policy ||= UriPolicy.new
       clock ||= SYSTEM_CLOCK
       super

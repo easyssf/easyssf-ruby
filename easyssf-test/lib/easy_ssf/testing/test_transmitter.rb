@@ -13,6 +13,12 @@ module EasySsf
     # transmitter's host to #handle without a socket, and #rack mounts the same handler on a Rack
     # server when a real port is wanted. The port of +ssftest+ of the Go port.
     #
+    # The client authenticates at the token endpoint with its secret (+CLIENT_SECRET+,
+    # +client_secret_basic+ or +client_secret_post+) unless the transmitter is told to require a
+    # signed assertion (#require_private_key_jwt), an assertion of the platform
+    # (#require_client_assertion) or, when it serves over TLS (#start_tls), a client certificate
+    # (#require_client_certificate).
+    #
     #   transmitter = EasySsf::Testing::TestTransmitter.new
     #   subject = EasySsf::Subjects.complex_subject(
     #     user: EasySsf::Subjects.iss_sub(transmitter.issuer, "alice"), session: EasySsf::Subjects.opaque("session-1")
@@ -62,6 +68,7 @@ module EasySsf
         @user_agent = nil
         @documents = {}
         @client = nil
+        @client_auth = ClientAuthentication.new(CLIENT_ID, CLIENT_SECRET)
         clear
         publish_jwks(@key)
         publish_metadata(location)
@@ -241,14 +248,116 @@ module EasySsf
         nil
       end
 
+      # The +Authorization+ header the receiver last asked the transmitter to send with a push on
+      # the stream, +nil+ if none was set; the stream configurations the transmitter returns do not
+      # contain it.
+      def push_authorization_header(stream_id)
+        @mutex.synchronize { @push_authorization_headers[stream_id] }
+      end
+
       # Forgets streams, queued SETs and what the receiver reported, and restores the knobs. The
-      # published documents and the request counter stay.
+      # published documents and the request counter stay, and so does how the client
+      # authenticates.
       def reset
         @mutex.synchronize do
           clear
+          @client_auth.failures.clear
           @polls_woken.broadcast
         end
         nil
+      end
+
+      # -- how the client authenticates --------------------------------------------------------------
+
+      # Makes the token endpoint authenticate the client with +private_key_jwt+ (RFC 7523; OpenID
+      # Connect Core 1.0, section 9) instead of its secret: the token request has to carry a JWT
+      # signed with one of the given keys, with the client id as +iss+ and +sub+, the token
+      # endpoint or the issuer as +aud+, an +exp+ in the future and a +jti+ that was not used
+      # before. +client_keys+ are the public keys of the client, as for #publish_jwks.
+      def require_private_key_jwt(*client_keys)
+        keys = client_keys.flatten.map { |key| Testing.public_jwk(key) }
+        @mutex.synchronize { @client_auth.require_private_key_jwt(keys) }
+        nil
+      end
+
+      # Makes the token endpoint authenticate the client by a JWT the platform it runs on issued
+      # for it (RFC 7523, section 2.2), such as the projected service account token of a
+      # Kubernetes pod, instead of its secret: the transmitter federates with the issuer of the
+      # platform. The token request has to carry a JWT signed with one of the given keys, with the
+      # given +iss+ and +sub+, the token endpoint or the issuer of the transmitter as +aud+ and an
+      # +exp+ in the future. The same JWT is accepted again until it expires, as the platform
+      # replaces it only then. #sign_client_assertion makes such a JWT.
+      #
+      # +issuer+ is the issuer of the platform, for Kubernetes the one of the cluster, +subject+
+      # the name of the client at the platform, for Kubernetes
+      # <tt>system:serviceaccount:<namespace>:<name></tt>, +issuer_keys+ the public keys of the
+      # platform, as for #publish_jwks.
+      def require_client_assertion(issuer, subject, *issuer_keys)
+        keys = issuer_keys.flatten.map { |key| Testing.public_jwk(key) }
+        @mutex.synchronize { @client_auth.require_client_assertion(issuer, subject, keys) }
+        nil
+      end
+
+      # Makes the token endpoint authenticate the client by the certificate of its TLS handshake
+      # (RFC 8705, section 2) instead of its secret, and binds the access token to it: stream
+      # management and poll requests with the token are answered with 401 unless the client
+      # presents the certificate there as well (RFC 8705, section 3). +client_certificate+ is an
+      # OpenSSL::X509::Certificate or a TlsIdentity. For a transmitter that serves over TLS, see
+      # #start_tls.
+      def require_client_certificate(client_certificate)
+        der = TlsIdentity.certificate_der(client_certificate)
+        @mutex.synchronize { @client_auth.require_client_certificate(der) }
+        nil
+      end
+
+      # Makes the token endpoint authenticate the client by its secret again, the default.
+      def require_client_secret
+        @mutex.synchronize { @client_auth.require_client_secret }
+        nil
+      end
+
+      # Why the transmitter refused clients, in the order of the requests: at the token endpoint,
+      # and at the other endpoints for an access token without the certificate it is bound to. A
+      # snapshot.
+      def client_authentication_failures
+        @mutex.synchronize { @client_auth.failures.dup }
+      end
+
+      # Signs a JWT as a platform does for a workload, to authenticate with where
+      # #require_client_assertion asks for one: with the token endpoint as +aud+, a +jti+ and an
+      # +iat+ of its own. +issuer_key+ is the key of the platform (a SigningKey), +issuer+ the
+      # issuer of the platform, +subject+ the name of the client at the platform and +expires_at+
+      # the +exp+ of the JWT (a Time).
+      def sign_client_assertion(issuer_key, issuer, subject, expires_at)
+        claims = {
+          "iss" => issuer, "sub" => subject, "aud" => token_url, "jti" => EasySsf.new_jti,
+          "iat" => Time.now.to_i, "exp" => expires_at.to_i
+        }
+        Testing.sign(issuer_key, JWT_TYPE, claims)
+      end
+
+      # Serves the transmitter over TLS on a loopback port, for tests of mutual TLS, which the
+      # in-process #client cannot do: there is no handshake. The issuer stays the one of the
+      # transmitter; TlsServer#client hands out clients that reach the port under it, so +server+
+      # (a TlsIdentity) has to be valid for the host of the issuer,
+      # <tt>EasySsf::Testing.new_tls_identity("transmitter", transmitter.host)</tt>.
+      #
+      # The server asks every client for a certificate without requiring one: a client without
+      # certificate is refused where one is needed, at the token endpoint once
+      # #require_client_certificate was called, and a client with a certificate that is not one
+      # of +trusted_clients+ fails the handshake. Returns the TlsServer; close it when the test is
+      # done. With a block the server is given to the block and closed when the block returns or
+      # raises, and what the block returns is returned: the <tt>async with</tt> of the Python
+      # port.
+      def start_tls(server, *trusted_clients)
+        started = TlsServer.start(self, server, trusted_clients.flatten)
+        return started unless block_given?
+
+        begin
+          yield started
+        ensure
+          started.close
+        end
       end
 
       # -- documents and streams ---------------------------------------------------------------------
@@ -266,9 +375,11 @@ module EasySsf
       end
 
       # Serves the public keys as the JWK Set, replacing the one before. A key is a SigningKey, an
-      # EasySsf::Signing::Signer (anything with a +public_jwk+) or a JWK (a Hash).
+      # EasySsf::Signing::Signer (anything with a +public_jwk+), an OpenSSL::PKey of any type or a
+      # public JWK (a Hash), for tests with a transmitter that does not sign with RSA; the
+      # +PublishJWKS+ and +PublishJWKs+ of the Go port.
       def publish_jwks(*keys)
-        jwks = keys.flatten.map { |key| key.respond_to?(:public_jwk) ? key.public_jwk : key }
+        jwks = keys.flatten.map { |key| Testing.public_jwk(key) }
         publish_document(REALM + JWKS_PATH, JSON.generate({ "keys" => jwks }))
       end
 
@@ -399,6 +510,9 @@ module EasySsf
         @verification_requests = []
         @added_subjects = []
         @removed_subjects = []
+        # the authorization_header of the delivery by stream, kept to itself as transmitters do
+        # with the secret of the receiver
+        @push_authorization_headers = {}
         @polls = 0
         @last_poll_request = {}
         @long_poll_hold = 0
@@ -432,6 +546,10 @@ module EasySsf
         # conformance suite has it next to the transmitter
         return handle_token(request) if [TOKEN_PATH.delete_prefix("/"), "token"].include?(endpoint)
         return respond_with(401) unless request.headers["Authorization"] == "Bearer #{@valid_access_token}"
+        unless @client_auth.presents_bound_certificate?(request, endpoint)
+          # RFC 8705, section 3: the token is of no use without the certificate it is bound to
+          return Response.new(401, JSON_HEADERS.merge("WWW-Authenticate" => 'Bearer error="invalid_token"'), "")
+        end
 
         claims = claims_in(request.body)
         stream_id = request.params["stream_id"]
@@ -473,13 +591,11 @@ module EasySsf
 
       def handle_token(request)
         form = form_of(request.body)
-        basic = basic_auth(request.headers["Authorization"])
-        authenticated = basic == [CLIENT_ID, CLIENT_SECRET] ||
-                        (form["client_id"] == CLIENT_ID && form["client_secret"] == CLIENT_SECRET)
-        unless authenticated && form["grant_type"] == "client_credentials"
-          return respond_json(401, { "error" => "invalid_client" })
-        end
+        failure = @client_auth.authenticate(request, form, token_url, @issuer)
+        return respond_json(401, { "error" => "invalid_client", "error_description" => failure }) unless failure.nil?
+        return respond_json(400, { "error" => "unsupported_grant_type" }) if form["grant_type"] != "client_credentials"
 
+        @client_auth.bind_access_token(request)
         @tokens += 1
         respond_json(200, { "access_token" => @valid_access_token, "token_type" => "Bearer", "expires_in" => 300 })
       end
@@ -488,16 +604,6 @@ module EasySsf
         URI.decode_www_form(body.dup.force_encoding(Encoding::UTF_8).scrub).reverse.to_h
       rescue ArgumentError
         {}
-      end
-
-      def basic_auth(header)
-        scheme, credentials = header.to_s.split(" ", 2)
-        return nil unless scheme&.downcase == "basic"
-
-        user, separator, password = credentials.to_s.strip.unpack1("m0").partition(":")
-        separator.empty? ? nil : [user, password]
-      rescue ArgumentError
-        nil
       end
 
       def handle_streams(method, stream_id, request)
@@ -542,7 +648,9 @@ module EasySsf
         requested = stream["events_requested"]
         stream["events_delivered"] = requested.is_a?(Array) ? requested.dup : []
         delivery = (Claims.object_member(stream, "delivery") || {}).dup
-        delivery.delete("authorization_header")
+        # kept to itself, as transmitters do with the secret of the receiver
+        header = delivery.delete("authorization_header")
+        @push_authorization_headers[stream["stream_id"]] = header if header.is_a?(String) && !header.empty?
         delivery["endpoint_url"] = poll_url if Claims.string_member(delivery, "method") == POLL_URI
         stream["delivery"] = delivery
         @streams << stream

@@ -14,6 +14,10 @@ require_relative "testing/response"
 require_relative "testing/in_process_adapter"
 require_relative "testing/metadata_location"
 require_relative "testing/reported_error"
+require_relative "testing/client_authentication"
+require_relative "testing/tls_identity"
+require_relative "testing/tls_adapter"
+require_relative "testing/tls_server"
 require_relative "testing/test_transmitter"
 
 module EasySsf

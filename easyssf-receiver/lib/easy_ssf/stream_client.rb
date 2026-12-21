@@ -20,6 +20,10 @@ module EasySsf
   # Every call blocks until the transmitter answered and raises StreamError if it failed. Safe for
   # concurrent use.
   class StreamClient
+    ERROR_MEMBERS = %w[err error description error_description].freeze
+    MAX_ERROR_LENGTH = 300
+    private_constant :ERROR_MEMBERS, :MAX_ERROR_LENGTH
+
     # Where the endpoints come from, a MetadataResolver.
     attr_reader :metadata_resolver
     # What the calls go through, an Authorizer.
@@ -235,10 +239,34 @@ module EasySsf
       end
       unless response.successful?
         raise StreamError.new(response.status, nil,
-                              "#{method} #{url} failed with status #{response.status}: #{response.text}")
+                              "#{method} #{url} failed with status #{response.status}#{error_of(response.body, body)}")
       end
 
       response.body
+    end
+
+    # What the transmitter says about a failed call, for the message of the error, which is
+    # logged and shown by health checks. Only the error code and description of an error document
+    # are taken (SSF 1.0 leaves the body of an error response open, transmitters answer with
+    # +err+ and +description+ or with the +error+ and +error_description+ of OAuth 2.0), not the
+    # body as it is: a transmitter that echoes the rejected stream configuration would put the
+    # +authorization_header+ of the push endpoint into the logs.
+    def error_of(response_body, request_body)
+      begin
+        document = Claims.parse(response_body)
+      rescue ArgumentError
+        return ""
+      end
+      parts = ERROR_MEMBERS.filter_map { |member| document[member].is_a?(String) ? document[member].strip : nil }
+      text = parts.reject(&:empty?).join(", ")
+      return "" if text.empty?
+
+      result = ": #{text}"
+      result = "#{result[0, MAX_ERROR_LENGTH]}..." if result.length > MAX_ERROR_LENGTH
+      # a description may quote the request all the same
+      secret = Claims.string_member(Claims.object_member(request_body, "delivery"), "authorization_header")
+      result = result.gsub(secret, "***") unless secret.nil?
+      result
     end
 
     def parse_stream(body)

@@ -25,6 +25,17 @@ module EasySsf
         SHARED_LOCK.synchronize { @shared_key ||= generate_key(2048, "test-key") }
       end
 
+      # The public JWK of a key of any type (a Hash with String keys): of a SigningKey with its
+      # +kid+ and +use+, of an EasySsf::Signing::Signer (anything with a +public_jwk+) as it gives
+      # it, of an OpenSSL::PKey without a +kid+; a Hash is taken for a public JWK as it is.
+      def public_jwk(key)
+        return key.public_jwk if key.respond_to?(:public_jwk)
+        return key.transform_keys(&:to_s) if key.is_a?(Hash)
+
+        # the jwt gem gives every key a kid, its thumbprint: a key that has none publishes none
+        JWT::JWK.new(key).export.transform_keys(&:to_s).except("kid")
+      end
+
       # Signs the claims with +RS256+; +typ+ is the +typ+ header, left out if +nil+ or blank.
       # EasySsf::Signing::SECEVENT_JWT_TYPE makes a SET.
       def sign(key, typ, claims)

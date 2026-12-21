@@ -2,7 +2,9 @@
 
 require "test_helper"
 require "logger"
+require "stringio"
 require "easy_ssf/receiver"
+require "easy_ssf/rack"
 require "easy_ssf/testing"
 
 # The configured receiver: +SsfReceiverOptionsValidator+, +SsfTransmitterFactory+ and the hosting
@@ -232,8 +234,10 @@ class ReceiverTest < Minitest::Test
   def test_session_terminator_is_called_for_session_events
     transmitter = TestTransmitter.new
     terminated = []
-    terminate = lambda do |subject|
+    within = []
+    terminate = lambda do |subject, issuers|
       terminated << subject
+      within << issuers
       1
     end
     receiver = receiver(push_config(transmitter), http_client: transmitter.client, session_terminator: terminate)
@@ -242,6 +246,7 @@ class ReceiverTest < Minitest::Test
 
     assert_equal 202, receiver.push_handler.handle(SECRET, encoded_set).status
     assert_equal ["s1"], terminated.map(&:session_id), "terminated"
+    assert_equal [transmitter.issuer], within[0], "within the issuer of the transmitter"
   end
 
   def test_user_agent_is_sent_when_configured
@@ -562,5 +567,111 @@ class ReceiverTest < Minitest::Test
 
     refute_predicate receiver, :started?
     assert pollers.none?(&:running?), "a start that raced a stop left a poller running"
+  end
+
+  # PerTransmitterPushEndpointIntegrationTests of the Spring Boot starter
+
+  # A receiver with two transmitters that push and one that is polled.
+  def pushing(endpoints)
+    first = TestTransmitter.new(host: "first.example")
+    second = TestTransmitter.new(host: "second.example")
+    polled = TestTransmitter.new(host: "polled.example")
+    config = EasySsf.default_receiver_config
+    config.transmitter_issuer = first.issuer
+    config.expected_audience = AUDIENCE
+    config.push.expected_auth_header = "Bearer first"
+    config.push.endpoints = endpoints
+    other = TransmitterConfig.new(transmitter_issuer: second.issuer, expected_audience: AUDIENCE)
+    other.push.expected_auth_header = "Bearer second"
+    poll = TransmitterConfig.new(transmitter_issuer: polled.issuer, expected_audience: AUDIENCE,
+                                 delivery_method: "poll")
+    poll.poll.endpoint_url = polled.poll_url
+    poll.poll.auto_startup = false
+    config.transmitters = { "second" => other, "polled" => poll }
+    [first, second, receiver(config, http_client: EasySsf::Testing.client_for(first, second, polled))]
+  end
+
+  def a_set_of(transmitter)
+    transmitter.set("CaepSessionRevoked", alice(transmitter))
+  end
+
+  # The status and the body the push endpoints of the receiver answer a POST with.
+  def post(receiver, path, authorization, body)
+    env = { "REQUEST_METHOD" => "POST", "SCRIPT_NAME" => "", "PATH_INFO" => path, "HTTP_AUTHORIZATION" => authorization,
+            "rack.input" => StringIO.new(body) }
+    status, _, content = EasySsf::Rack.push_endpoints_app(receiver.push_endpoints).call(env)
+    [status, content.join]
+  end
+
+  def test_serves_an_endpoint_per_transmitter_next_to_the_shared_one
+    first, second, receiver = pushing("both")
+
+    assert_equal ["/ssf/push", "/ssf/push/default", "/ssf/push/second"], receiver.push_endpoints.keys
+    # the shared endpoint tells the transmitters apart by the issuer of the SET
+    assert_equal 202, post(receiver, "/ssf/push", "Bearer first", a_set_of(first)).first
+    assert_equal 202, post(receiver, "/ssf/push", "Bearer second", a_set_of(second)).first
+    # the endpoint of a transmitter
+    assert_equal 202, post(receiver, "/ssf/push/default", "Bearer first", a_set_of(first)).first
+    assert_equal 202, post(receiver, "/ssf/push/second", "Bearer second", a_set_of(second)).first
+    # the header of the transmitter of the endpoint, checked before the body is read
+    endpoint = receiver.push_endpoints["/ssf/push/second"]
+
+    assert_equal 401, endpoint.authenticate("Bearer first")&.status
+    assert_nil receiver.push_handler.authenticate("Bearer first"), "the shared endpoint cannot tell yet"
+    # a valid SET of another transmitter of the receiver
+    status, body = post(receiver, "/ssf/push/second", "Bearer second", a_set_of(first))
+
+    assert_equal 400, status
+    assert_equal "invalid_issuer", JSON.parse(body)["err"]
+    # no transmitter of that name, one that is polled, and paths below
+    ["/ssf/push/unknown", "/ssf/push/polled", "/ssf/push/", "/ssf/push/second/more", "/ssf/pushy",
+     "/other"].each do |path|
+      assert_equal 404, post(receiver, path, "Bearer second", a_set_of(second)).first, path
+    end
+    refute_nil receiver.push_handler_for("second")
+    assert_nil receiver.push_handler_for("polled"), "a handler per transmitter that pushes"
+    assert_nil receiver.push_handler_for("unknown")
+  end
+
+  def test_serves_the_endpoints_the_configuration_asks_for
+    first, _, shared = pushing("")
+
+    assert_equal ["/ssf/push"], shared.push_endpoints.keys, "shared, the default: the endpoint for all transmitters"
+    assert_equal 202, post(shared, "/ssf/push", "Bearer first", a_set_of(first)).first
+    assert_equal 404, post(shared, "/ssf/push/default", "Bearer first", a_set_of(first)).first
+    _, _, per_transmitter = pushing("per-transmitter")
+
+    assert_equal ["/ssf/push/default", "/ssf/push/second"], per_transmitter.push_endpoints.keys, "no shared endpoint"
+    assert_equal 404, post(per_transmitter, "/ssf/push", "Bearer first", a_set_of(first)).first
+    assert_equal 202, post(per_transmitter, "/ssf/push/default", "Bearer first", a_set_of(first)).first
+    config = push_config(first)
+    config.push.endpoints = "each"
+    failed = assert_raises(ConfigurationError) { receiver(config, http_client: first.client) }
+
+    assert_match(/push\.endpoints/, failed.message)
+    # a single transmitter has its endpoint as well
+    config.push.endpoints = "PER_TRANSMITTER"
+    single = receiver(config, http_client: first.client)
+
+    assert_equal 202, post(single, "/ssf/push/default", SECRET, a_set_of(first)).first
+    assert_equal 401, post(single, "/ssf/push/default", "Bearer wrong", a_set_of(first)).first
+  end
+
+  def test_rejected_set_of_a_made_up_issuer_counts_for_no_transmitter
+    transmitter = TestTransmitter.new
+    counted = []
+    counting = Class.new(NoopMetrics) do
+      define_method(:set_received) { |issuer, _delivery, _outcome| counted << issuer }
+    end
+    receiver = receiver(push_config(transmitter), http_client: transmitter.client, metrics: counting.new)
+    claims = transmitter.set_claims("CaepSessionRevoked", alice(transmitter))
+    claims["aud"] = "https://another-receiver.example"
+
+    assert_equal 400, receiver.push_handler.handle(SECRET, transmitter.sign_set(claims)).status
+    claims["iss"] = "https://made-up.example"
+
+    assert_equal 400, receiver.push_handler.handle(SECRET, transmitter.sign_set(claims)).status
+    # no transmitter is nil here, "" in the Python port
+    assert_equal [transmitter.issuer, nil], counted
   end
 end

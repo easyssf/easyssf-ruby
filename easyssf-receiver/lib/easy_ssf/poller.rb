@@ -13,6 +13,10 @@ require "time"
 # The parts: PendingAck, PollAckStore and InMemoryPollAckStore, the PollEndpoint, the
 # PollerOptions, the PollError and here the Poller.
 module EasySsf
+  # How long Poller#stop goes on sending pending acknowledgements, batch after batch, and the most
+  # one of these requests waits for its response, in seconds.
+  FLUSH_TIME = 5
+
   # Fetches SETs from the poll endpoint of the transmitter (RFC 8936).
   #
   # A SET is acknowledged once it was handled. An invalid SET is reported as an error to the
@@ -63,9 +67,12 @@ module EasySsf
     # ended its pause.
     Run = Struct.new(:thread, :stopped, :woken)
     # What a poll did: how many SETs it fetched, whether it made no request, and whether that was
-    # for want of an endpoint.
-    PollResult = Data.define(:fetched, :skipped, :endpoint_unknown) do
-      def initialize(fetched: 0, skipped: false, endpoint_unknown: false)
+    # for want of an endpoint. +fetched+ is the number of SETs the transmitter returned, +settled+
+    # the number of them that were acknowledged or reported as invalid, so that the transmitter
+    # does not deliver them again, +failures+ what kept a SET from being processed that is not one
+    # of the expected reasons.
+    PollResult = Data.define(:fetched, :settled, :failures, :skipped, :endpoint_unknown) do
+      def initialize(fetched: 0, settled: 0, failures: [].freeze, skipped: false, endpoint_unknown: false)
         super
       end
     end
@@ -123,6 +130,7 @@ module EasySsf
       @last_poll_at = nil
       @last_successful_poll_at = nil
       @last_poll_error = nil
+      @empty_response_seen = false
     end
 
     # Whether the poller long polls.
@@ -152,9 +160,10 @@ module EasySsf
     end
 
     # Stops polling: ends the polling thread and waits for it, and sends the pending
-    # acknowledgements with a last request unless <tt>PollerOptions#flush_on_stop</tt> says
-    # otherwise. The acknowledgements are sent also when the thread ended before, or was never
-    # started.
+    # acknowledgements, in as many requests as their number takes and for FLUSH_TIME at most,
+    # unless <tt>PollerOptions#flush_on_stop</tt> says otherwise. The acknowledgements are sent
+    # also when the thread ended before, or was never started. A store or a transmitter that
+    # fails does not keep the poller from stopping.
     #
     # The thread is woken from its pause; a poll under way ends first, see the note on threads of
     # the class for how long a held long poll can take. Called on the polling thread itself (by a
@@ -207,7 +216,9 @@ module EasySsf
       @mutex.synchronize { @last_successful_poll_at }
     end
 
-    # Why the last poll failed, +nil+ if it succeeded or none was made yet.
+    # Why the last poll failed or, if it succeeded, why a SET it fetched could not be processed for
+    # a reason nobody expected, a failing store for instance; +nil+ if neither or no poll was made
+    # yet.
     def last_poll_error
       @mutex.synchronize { @last_poll_error }
     end
@@ -294,8 +305,11 @@ module EasySsf
           wait = [options.endpoint_retry, options.interval].min
         elsif result.skipped
           wait = pause_while_skipped
-        elsif long_polling? && (result.fetched.positive? || Internal.monotonic - started >= MIN_HOLD)
-          # the transmitter held the request: the next one follows at once
+        elsif long_polling? && (result.settled.positive? || Internal.monotonic - started >= MIN_HOLD)
+          # the transmitter held the request: the next one follows at once. A SET that was
+          # neither acknowledged nor reported, as a handler failed on it, is returned at once by
+          # the next request: without a pause the transmitter and the handler would be called
+          # back to back until the handler recovers
           wait = 0
         end
         return if wait.positive? && !pause(run, wait)
@@ -384,13 +398,15 @@ module EasySsf
       succeeded_at = @options.clock.call
       @mutex.synchronize do
         @last_successful_poll_at = succeeded_at
-        @last_poll_error = nil
+        # the poll itself succeeded; a SET that could not be processed for a reason nobody
+        # expected still shows, in the health details for instance
+        @last_poll_error = result.failures.first
       end
       result
     end
 
     def poll_requests(endpoint, key, hold, run)
-      fetched = 0
+      result = PollResult.new
       more_available = true
       requests = 0
       while more_available && requests < MAX_REQUESTS_PER_POLL
@@ -399,20 +415,33 @@ module EasySsf
 
         # only the first request of a poll is held, a backlog is fetched right away
         response = request(endpoint, key, @options.max_events, !(hold && requests.zero?), run)
-        sets = sets_of(response)
-        sets.each { |jti, encoded| process(key, jti, encoded) }
-        fetched += sets.size
-        more_available = response["moreAvailable"] == true && !sets.empty?
+        result, sets = process_all(result, key, response)
+        more_available = response["moreAvailable"] == true && sets.positive?
         requests += 1
       end
       if !hold && !stopped?(run) && pending_size(key).positive?
         # acknowledge right away instead of with the next poll; a long poll sends its next
         # request at once anyway
-        sets = sets_of(request(endpoint, key, 0, true, run))
-        sets.each { |jti, encoded| process(key, jti, encoded) }
-        fetched += sets.size
+        result, = process_all(result, key, request(endpoint, key, 0, true, run))
       end
-      PollResult.new(fetched: fetched)
+      result
+    end
+
+    # Processes the SETs of a poll response: the result with them added, and their number.
+    def process_all(result, key, response)
+      sets = sets_of(response)
+      settled = 0
+      failures = []
+      sets.each do |jti, encoded|
+        done, failure = process(key, jti, encoded)
+        settled += 1 if done
+        failures << failure unless failure.nil?
+      end
+      result = result.with(
+        fetched: result.fetched + sets.size, settled: result.settled + settled,
+        failures: (result.failures + failures).freeze
+      )
+      [result, sets.size]
     end
 
     # The number of entries waiting in the store; 0 if it cannot be read, as Go: the
@@ -423,6 +452,11 @@ module EasySsf
       0
     end
 
+    # Processes one polled SET. The first value says whether the SET was acknowledged or reported
+    # as invalid, so that the transmitter does not deliver it again; the second, if not +nil+,
+    # what kept it from being processed that is not one of the expected reasons, a store that
+    # fails for instance: such a SET is not acknowledged, and the SETs that came with it are
+    # processed all the same.
     def process(key, jti, encoded_set)
       # the key of a SET in the response is its jti (RFC 8936, section 2.4). A SET listed under
       # another key would be acknowledged under a key that is not its own, so it is reported
@@ -433,10 +467,10 @@ module EasySsf
         message = "The SET has the jti #{set_jti.inspect} but is listed under #{jti.inspect}"
         logger.warn { "Rejecting polled SET: #{message} jti=#{jti}" }
         @metrics.set_received(@options.transmitter, DeliveryMethod::POLL, SetOutcome::INVALID)
-        record(key, PendingAck.ack_error(jti, ErrorCode::INVALID_REQUEST, message))
-        return
+        return record(key, PendingAck.ack_error(jti, ErrorCode::INVALID_REQUEST, message))
       end
       ack = nil
+      failure = nil
       begin
         @processor.process(encoded_set, DeliveryMethod::POLL)
         ack = PendingAck.ack(jti)
@@ -448,6 +482,11 @@ module EasySsf
         if rejected.nil?
           # not acknowledged, the transmitter delivers the SET again
           logger.warn { "Could not process polled SET jti=#{jti} error=#{e.message}" }
+          if HandlingError.of(e).nil? && TransmitterUnavailableError.of(e).nil?
+            # a handler that failed was logged and is expected to recover; a store that fails is
+            # not
+            failure = "Could not process SET #{jti}: #{e.message}"
+          end
         else
           logger.warn do
             "Rejecting polled SET jti=#{jti} code=#{rejected.code} description=#{rejected.description}"
@@ -455,9 +494,10 @@ module EasySsf
           ack = PendingAck.ack_error(jti, rejected.code, rejected.description)
         end
       end
-      record(key, ack) unless ack.nil?
+      ack.nil? ? [false, failure] : record(key, ack)
     end
 
+    # Records the acknowledgement: whether it was recorded and, if not, why.
     def record(key, ack)
       begin
         @store.record(key, ack)
@@ -465,8 +505,10 @@ module EasySsf
         logger.warn do
           "Could not record the acknowledgement of the polled SET jti=#{ack.jti} error=#{e.message}"
         end
+        return [false, "Could not record the acknowledgement of SET #{ack.jti}: #{e.message}"]
       end
       report_pending(key)
+      [true, nil]
     end
 
     def report_pending(key)
@@ -481,8 +523,9 @@ module EasySsf
     # body (a Hash): the one method that sends a poll request, for a poll as well as for the
     # acknowledgements flushed on stop, so that no path sends the access token around the URI
     # policy. +run+ is the run of the thread the request belongs to, +nil+ on the thread of a
-    # caller: the request carries the probe that tells whether the run was stopped.
-    def request(endpoint, key, max_events, return_immediately, run)
+    # caller: the request carries the probe that tells whether the run was stopped. +within+
+    # bounds how long the request waits for its response, in seconds, for the flush on stop.
+    def request(endpoint, key, max_events, return_immediately, run, within: nil)
       options = @options
       # the endpoint of a registered stream comes from the transmitter: checked like a configured
       # one, the receiver's token must not go to http
@@ -494,6 +537,7 @@ module EasySsf
       end
       timeout = options.timeout
       timeout = options.long_polling_hold + LONG_POLL_MARGIN if !return_immediately && options.long_polling?
+      timeout = [timeout.nil? || !timeout.positive? ? DEFAULT_HTTP_TIMEOUT : timeout, within].min unless within.nil?
       started = Internal.monotonic
       begin
         # not retried: the poller has its interval, and a 429 or 503 pauses it below
@@ -514,7 +558,14 @@ module EasySsf
         pause_if_asked(response)
         raise PollError, "Poll request to #{endpoint} failed with status #{response.status}"
       end
-      parsed = parse(response, endpoint, started)
+      begin
+        parsed = poll_response(response.body)
+      rescue ArgumentError => e
+        completed(started, false)
+        raise PollError, "Poll request to #{endpoint} failed: #{e.message}"
+      end
+      # only a poll response tells that the transmitter took the acknowledgements: after any
+      # other answer they stay pending and are sent again, which does no harm
       unless pending.empty?
         begin
           @store.remove(key, pending.map(&:jti))
@@ -547,42 +598,109 @@ module EasySsf
       body
     end
 
-    # The JSON object of a successful poll response, empty if the body is empty or another JSON
-    # value.
-    def parse(response, endpoint, started)
-      text = response.text
-      return {} if text.strip.empty?
+    # Parses the body of a poll response. RFC 8936, section 2.3: the response to a poll request is
+    # a JSON document with the member +sets+, a JSON object that is empty if there are no SETs.
+    # Anything else is not the answer of a poll endpoint: taken for "no SETs" it would let a
+    # transmitter that does not deliver look like one that has nothing to deliver. An empty body
+    # and a JSON object without +sets+ are taken for that only where
+    # <tt>PollerOptions#allow_empty_response</tt> says so.
+    #
+    # Raises ArgumentError if the body is not a poll response.
+    def poll_response(body)
+      empty = body.to_s.strip.empty?
+      response = {}
+      unless empty
+        begin
+          response = Claims.parse(body)
+        rescue ArgumentError
+          raise ArgumentError, "the response is not a JSON object (RFC 8936, section 2.3)"
+        end
+      end
+      if empty || !response.key?("sets")
+        unless @options.allow_empty_response
+          raise ArgumentError, "the response has no body (RFC 8936, section 2.3)" if empty
 
-      value = JSON.parse(text)
-      value.is_a?(Hash) ? value : {}
-    rescue JSON::ParserError => e
-      completed(started, false)
-      raise PollError.new("Poll request to #{endpoint} failed: the response is not JSON", cause: e)
+          raise ArgumentError, "the response has no 'sets' member (RFC 8936, section 2.3)"
+        end
+        warn_about_empty_response(empty)
+        return response
+      end
+      unless response["sets"].is_a?(Hash)
+        raise ArgumentError, "the 'sets' member of the response is not a JSON object (RFC 8936, section 2.3)"
+      end
+
+      response
+    end
+
+    def warn_about_empty_response(empty)
+      first = @mutex.synchronize do
+        seen = @empty_response_seen
+        @empty_response_seen = true
+        !seen
+      end
+      return unless first
+
+      logger.warn do
+        "The poll endpoint answered #{empty ? "without a body" : "without a 'sets' member"}, which is taken " \
+          "for a response without SETs as configured. RFC 8936, section 2.3 requires an empty 'sets' object; " \
+          "this is logged once transmitter=#{@options.transmitter}"
+      end
     end
 
     def completed(started, success)
       @metrics.poll_completed(@options.transmitter, Internal.monotonic - started, success)
     end
 
-    # Sends the pending acknowledgements with a request that asks for no SETs, best effort.
+    # Sends the pending acknowledgements with requests that ask for no SETs, best effort: a
+    # request carries a batch (<tt>PollerOptions#max_ack_batch</tt>), so there are as many as it
+    # takes, until one fails, one leaves as many pending as there were or FLUSH_TIME is over; the
+    # time that is left is also the most a request waits for its response. What is left is sent
+    # with the next poll, by a store that outlives the process, or delivered again by the
+    # transmitter.
     def flush_acks
       endpoint = current_endpoint
       return if endpoint.nil?
 
       key = ack_key_for(endpoint)
-      return if pending_size(key).zero? || !@polling.try_lock
+      pending = pending_size(key)
+      return if pending.zero? || !@polling.try_lock
 
       begin
-        request(endpoint, key, 0, true, nil)
-        logger.debug { "Acknowledged the pending SETs before stopping" }
+        pending = flush_batches(endpoint, key, pending)
       rescue StandardError => e # best effort
         logger.debug do
           "Could not acknowledge the pending SETs before stopping, they are sent with the next poll " \
             "error=#{e.message}"
         end
+        return
       ensure
         @polling.unlock
       end
+      if pending.positive?
+        logger.debug do
+          "Stopping with pending acknowledgements, they are sent with the next poll pending=#{pending}"
+        end
+      else
+        logger.debug { "Acknowledged the pending SETs before stopping" }
+      end
+    end
+
+    # Sends batch after batch and returns how many acknowledgements are left.
+    def flush_batches(endpoint, key, pending)
+      deadline = Internal.monotonic + FLUSH_TIME
+      while pending.positive?
+        remaining = deadline - Internal.monotonic
+        raise Faraday::TimeoutError, "the acknowledgements were not sent within #{FLUSH_TIME} seconds" unless
+          remaining.positive?
+
+        request(endpoint, key, 0, true, nil, within: remaining)
+        left = pending_size(key)
+        # a store that cannot tell (0) or one that keeps what was sent
+        return left if left.zero? || left >= pending
+
+        pending = left
+      end
+      pending
     end
 
     # Honours a +Retry-After+ header in seconds on 429 and 503 (RFC 9110, section 10.2.3), and

@@ -10,7 +10,9 @@ module EasySsf
   class TransmitterConfig < Internal::ConfigSection
     # The JWS algorithms a receiver can be configured to accept, the asymmetric ones.
     SUPPORTED_ALGORITHMS = %w[RS256 RS384 RS512 PS256 PS384 PS512 ES256 ES384 ES512].freeze
-    private_constant :SUPPORTED_ALGORITHMS
+    # EasySsf::DEFAULT_ACCEPTED_ALGORITHMS, which is defined with the verifier.
+    DEFAULT_ACCEPTED_ALGORITHMS = %w[RS256 RS384 RS512 PS256 PS384 PS512 ES384 ES512].freeze
+    private_constant :SUPPORTED_ALGORITHMS, :DEFAULT_ACCEPTED_ALGORITHMS
 
     # The issuer of the transmitter, the +iss+ claim of its SETs. Required.
     setting :transmitter_issuer, :string
@@ -21,6 +23,10 @@ module EasySsf
     # Accepts +http+ for the issuer and the endpoints on hosts other than loopback. For
     # development only.
     setting :allow_insecure_http, :boolean, false
+    # Issuers the transmitter is responsible for besides its own: its events only take effect on
+    # the sessions and access tokens of users of these issuers. To set when the transmitter is not
+    # the identity provider that issues the tokens.
+    setting :subject_issuers, :strings
     # The audience the SETs must be addressed to, this receiver. Learned from the stream when the
     # receiver registers or looks it up.
     setting :expected_audience, :string
@@ -65,10 +71,10 @@ module EasySsf
       name.empty? ? SubjectCompatibilityMode::STRICT : SubjectCompatibilityMode.from_value(name)
     end
 
-    # The accepted algorithms, +RS256+ while none are configured.
+    # The accepted algorithms, the DEFAULT_ACCEPTED_ALGORITHMS while none are configured.
     def effective_accepted_algorithms
       algorithms = Array(set_validation.accepted_algorithms)
-      algorithms.empty? ? ["RS256"] : algorithms.dup
+      algorithms.empty? ? DEFAULT_ACCEPTED_ALGORITHMS.dup : algorithms.dup
     end
 
     # Checks the settings of the transmitter named +name+. Returns what is wrong, one String per
@@ -130,8 +136,10 @@ module EasySsf
     end
 
     def validate_oauth2(prefix, failures)
-      if oauth2.authenticates_with_request_body?.nil?
-        failures << "#{prefix}oauth2.client-authentication-method: must be client_secret_basic or client_secret_post"
+      method = oauth2.authentication_method
+      if method.nil?
+        failures << "#{prefix}oauth2.client-authentication-method: must be client_secret_basic, " \
+                    "client_secret_post, private-key-jwt, client-assertion or tls-client-auth"
       end
       [
         ["oauth2.token-uri", oauth2.token_uri],
@@ -142,12 +150,33 @@ module EasySsf
 
         failures << "#{prefix}#{key}: must be an absolute URI with a host: #{value}"
       end
-      return unless Claims.blank?(transmitter_access_token) && !Internal.empty?(oauth2.token_uri) &&
-                    (Claims.blank?(oauth2.client_id) || Claims.blank?(oauth2.client_secret))
+      return unless Claims.blank?(transmitter_access_token) && !Internal.empty?(oauth2.token_uri) && !method.nil?
 
-      failures <<
-        "#{prefix}oauth2.client-id: #{prefix}oauth2.client-id and #{prefix}oauth2.client-secret are required to " \
-        "obtain access tokens from #{prefix}oauth2.token-uri"
+      validate_client_authentication(prefix, method, failures)
+    end
+
+    def validate_client_authentication(prefix, method, failures)
+      # RFC 8705, section 2: the certificate of the HTTP client authenticates; RFC 7523, section
+      # 2.2: a JWT does, which may tell the client as well. No secret in either case.
+      needs_id = method != CLIENT_ASSERTION
+      needs_secret = [CLIENT_SECRET_BASIC, CLIENT_SECRET_POST].include?(method)
+      if (needs_id && Claims.blank?(oauth2.client_id)) || (needs_secret && Claims.blank?(oauth2.client_secret))
+        failures <<
+          "#{prefix}oauth2.client-id: #{prefix}oauth2.client-id and #{prefix}oauth2.client-secret are required to " \
+          "obtain access tokens from #{prefix}oauth2.token-uri (no secret with " \
+          "#{prefix}oauth2.client-authentication-method = tls-client-auth, private-key-jwt or client-assertion)"
+      end
+      return unless method == PRIVATE_KEY_JWT
+
+      if Claims.blank?(oauth2.private_key_jwt.private_key)
+        failures <<
+          "#{prefix}oauth2.private-key-jwt.private-key: The private key to sign the client assertion with is " \
+          "required for #{prefix}oauth2.client-authentication-method = private-key-jwt"
+      end
+      algorithm = oauth2.private_key_jwt.algorithm.to_s.strip
+      return if algorithm.empty? || SUPPORTED_ALGORITHMS.include?(algorithm)
+
+      failures << "#{prefix}oauth2.private-key-jwt.algorithm: Not an RSA or ECDSA signature algorithm: #{algorithm}"
     end
 
     def validate_poll(prefix, failures)

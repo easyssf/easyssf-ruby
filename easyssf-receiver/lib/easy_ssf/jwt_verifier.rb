@@ -9,6 +9,7 @@ module EasySsf
   # +JwtSsfSetVerifier+ in .NET and Rust). Immutable and safe for concurrent use.
   class JwtVerifier
     include Verifier
+    include KnowsIssuer
 
     # The limits of joserfc as the Python port sets them, on the encoded segments: a SET may be
     # as large as MAX_SET_SIZE.
@@ -19,7 +20,10 @@ module EasySsf
     ALGORITHM_BY_CURVE = { "P-256" => "ES256", "P-384" => "ES384", "P-521" => "ES512" }.freeze
     # Ed25519 under both of its names (RFC 8037, RFC 9864), for the message of the refusal.
     EDDSA_NAMES = %w[EdDSA Ed25519].freeze
-    private_constant :JWS_HEADER_LIMIT, :JWS_SIGNATURE_LIMIT, :BASE64URL, :ALGORITHM_BY_CURVE, :EDDSA_NAMES
+    # draft-jones-jose-update-alg-recommendations-00, section 3: deprecated
+    ALGORITHMS_ON_256_BIT_CURVES = %w[ES256].freeze
+    private_constant :JWS_HEADER_LIMIT, :JWS_SIGNATURE_LIMIT, :BASE64URL, :ALGORITHM_BY_CURVE, :EDDSA_NAMES,
+                     :ALGORITHMS_ON_256_BIT_CURVES
 
     # The issuer every SET must be issued by.
     attr_reader :issuer
@@ -44,7 +48,13 @@ module EasySsf
       @issuer = issuer
       @keys = keys
       @options = options
+      warn_about_deprecated_algorithms
       freeze
+    end
+
+    # Implements KnowsIssuer: the issuer of this verifier.
+    def knows_issuer?(issuer)
+      !Claims.blank?(issuer) && issuer == @issuer
     end
 
     # Verifies the signature against the JWK Set and validates the claims. Returns the EventToken.
@@ -94,6 +104,17 @@ module EasySsf
     end
 
     private
+
+    def warn_about_deprecated_algorithms
+      deprecated = ALGORITHMS_ON_256_BIT_CURVES & @accepted
+      return if deprecated.empty?
+
+      (@options.logger || EasySsf.logger).warn do
+        "SETs may be signed with algorithms on 256-bit elliptic curves, which are being deprecated for JOSE; " \
+          "ask the transmitter for RSA with 3072 bits or more, ES384 or ES512 " \
+          "transmitter=#{@issuer} algorithms=#{deprecated.join(",")}"
+      end
+    end
 
     def unsupported(algorithm)
       if EDDSA_NAMES.include?(algorithm.to_s.strip)
@@ -236,8 +257,13 @@ module EasySsf
       if !expected.empty? && Claims.audiences(claims["aud"]).none? { |audience| expected.include?(audience) }
         raise RejectedError.new(ErrorCode::INVALID_AUDIENCE, "The SET is not addressed to this receiver")
       end
-      if Claims.string_member(claims, "jti").nil?
-        raise RejectedError.new(ErrorCode::INVALID_REQUEST, "The SET has no jti claim")
+
+      jti = Claims.string_member(claims, "jti")
+      raise RejectedError.new(ErrorCode::INVALID_REQUEST, "The SET has no jti claim") if jti.nil?
+      if jti.length > MAX_JTI_LENGTH
+        raise RejectedError.new(
+          ErrorCode::INVALID_REQUEST, "The jti claim of the SET is longer than #{MAX_JTI_LENGTH} characters"
+        )
       end
 
       issued_at = Claims.as_int(claims["iat"])

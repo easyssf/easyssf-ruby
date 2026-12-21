@@ -328,6 +328,7 @@ class ConfigTest < Minitest::Test
     assert_equal 10, config.poll.interval
     assert_equal true, config.poll.long_polling # rubocop:disable Minitest/AssertTruthy
     assert_equal 30, config.poll.long_polling_hold
+    assert_equal false, config.poll.allow_empty_response # rubocop:disable Minitest/RefuteFalse
     assert_equal 2 * MINUTE, config.poll.rate_limit.fallback_backoff
     assert_equal %w[RS256 PS256], config.effective_accepted_algorithms
     assert_equal 90, config.dedup.lease
@@ -371,8 +372,12 @@ class ConfigTest < Minitest::Test
     assert_equal true, config.set_validation.require_type_header # rubocop:disable Minitest/AssertTruthy
     assert_equal MINUTE, config.set_validation.clock_skew
     assert_same EasySsf::SubjectCompatibilityMode::STRICT, config.subject_compatibility
-    assert_equal ["RS256"], config.effective_accepted_algorithms
+    assert_equal EasySsf::DEFAULT_ACCEPTED_ALGORITHMS, config.effective_accepted_algorithms
+    assert_equal %w[RS256 RS384 RS512 PS256 PS384 PS512 ES384 ES512], config.effective_accepted_algorithms
+    assert_empty config.subject_issuers
     assert_equal "/ssf/push", config.push.endpoint_path
+    assert_equal EasySsf::PUSH_ENDPOINTS_SHARED, config.push.push_endpoints
+    assert_equal EasySsf::CLIENT_SECRET_BASIC, config.oauth2.authentication_method
     assert_equal 5, config.http.timeout
     assert_equal 4 << 20, config.http.max_response_size
     assert_equal 2, config.http.retry.max_retries
@@ -701,5 +706,95 @@ class ConfigTest < Minitest::Test
     termination.scim_attribute_claims = { "userName" => "preferred_username", "externalId" => "sub" }
 
     assert_equal [%w[externalId sub], %w[userName preferred_username]], termination.effective_scim_attribute_claims
+  end
+
+  def test_new_settings_bind_from_json
+    config = EasySsf::ReceiverConfig.from_hash(JSON.parse(<<~JSON))
+      {
+        "transmitter-issuer": "https://ssf.example",
+        "subject-issuers": ["https://idp.example"],
+        "expected-audience": "https://app.example",
+        "poll": {"allow-empty-response": true},
+        "push": {"endpoints": "both"},
+        "oauth2": {"token-uri": "https://idp.example/token", "client-id": "app",
+            "client-authentication-method": "private-key-jwt",
+            "private-key-jwt": {"private-key": "file:/etc/ssf/receiver.key", "private-key-password": "pw",
+                "key-id": "k1", "algorithm": "PS256", "audience": "https://idp.example"},
+            "client-assertion": {"file": "/var/run/secrets/tokens/ssf"}}
+      }
+    JSON
+    config.validate
+
+    assert_equal ["https://idp.example"], config.subject_issuers
+    assert_equal true, config.poll.allow_empty_response # rubocop:disable Minitest/AssertTruthy
+    assert_equal EasySsf::PUSH_ENDPOINTS_BOTH, config.push.push_endpoints
+    assert_equal EasySsf::PRIVATE_KEY_JWT, config.oauth2.authentication_method
+    jwt = config.oauth2.private_key_jwt
+
+    assert_equal ["k1", "PS256", "https://idp.example"], [jwt.key_id, jwt.algorithm, jwt.audience]
+    assert_equal "pw", jwt.private_key_password
+    assert_equal "/var/run/secrets/tokens/ssf", config.oauth2.client_assertion.file
+    # neither the key nor its password shows
+    refute_includes config.inspect, "receiver.key"
+    refute_includes config.inspect, '"pw"'
+    assert_equal config.oauth2, EasySsf::ReceiverConfig.from_hash(config.to_h).oauth2
+    {
+      "" => EasySsf::CLIENT_SECRET_BASIC, "basic" => EasySsf::CLIENT_SECRET_BASIC,
+      "POST" => EasySsf::CLIENT_SECRET_POST, "client_secret_post" => EasySsf::CLIENT_SECRET_POST,
+      "private_key_jwt" => EasySsf::PRIVATE_KEY_JWT, "client-assertion" => EasySsf::CLIENT_ASSERTION,
+      "tls-client-auth" => EasySsf::TLS_CLIENT_AUTH, "self_signed_tls_client_auth" => EasySsf::TLS_CLIENT_AUTH
+    }.each do |name, expected|
+      assert_equal expected, EasySsf::OAuth2Config.new(client_authentication_method: name).authentication_method, name
+    end
+    # without a secret: tls-client-auth needs the client id, client-assertion not even that
+    config.oauth2.client_authentication_method = "tls-client-auth"
+    config.oauth2.client_id = nil
+
+    assert_match(/oauth2\.client-id/, assert_raises(EasySsf::ConfigurationError) { config.validate }.message)
+    config.oauth2.client_authentication_method = "client-assertion"
+    config.validate
+    config.oauth2.client_authentication_method = "none"
+
+    assert_match(/client-authentication-method/, assert_raises(EasySsf::ConfigurationError) { config.validate }.message)
+  end
+
+  # EdDSA is no algorithm of this port, so it is refused like HS256.
+  def test_private_key_jwt_needs_a_key_and_an_rsa_or_ecdsa_algorithm
+    config = default_receiver_config
+    config.transmitter_issuer = "https://ssf.example"
+    config.expected_audience = "https://app.example"
+    config.oauth2.token_uri = "https://idp.example/token"
+    config.oauth2.client_id = "app"
+    config.oauth2.client_authentication_method = "private-key-jwt"
+
+    assert_match(/oauth2\.private-key-jwt\.private-key/,
+                 assert_raises(EasySsf::ConfigurationError) { config.validate }.message)
+    config.oauth2.private_key_jwt.private_key = "/etc/ssf/receiver.key"
+    config.validate
+    %w[HS256 EdDSA none].each do |algorithm|
+      config.oauth2.private_key_jwt.algorithm = algorithm
+
+      assert_match(/oauth2\.private-key-jwt\.algorithm/,
+                   assert_raises(EasySsf::ConfigurationError) { config.validate }.message, algorithm)
+    end
+  end
+
+  def test_push_endpoints_are_shared_per_transmitter_or_both
+    config = default_receiver_config
+    config.transmitter_issuer = "https://ssf.example"
+    config.expected_audience = "https://app.example"
+    {
+      "" => EasySsf::PUSH_ENDPOINTS_SHARED, "shared" => EasySsf::PUSH_ENDPOINTS_SHARED,
+      "PER_TRANSMITTER" => EasySsf::PUSH_ENDPOINTS_PER_TRANSMITTER,
+      "per-transmitter" => EasySsf::PUSH_ENDPOINTS_PER_TRANSMITTER, " Both " => EasySsf::PUSH_ENDPOINTS_BOTH
+    }.each do |name, expected|
+      config.push.endpoints = name
+
+      assert_equal expected, config.push.push_endpoints, name
+      config.validate
+    end
+    config.push.endpoints = "each"
+
+    assert_match(/push\.endpoints/, assert_raises(EasySsf::ConfigurationError) { config.validate }.message)
   end
 end

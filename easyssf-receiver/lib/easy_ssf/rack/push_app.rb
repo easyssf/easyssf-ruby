@@ -4,8 +4,10 @@ module EasySsf
   module Rack
     # The push endpoint as a Rack application, for any Rack server or framework: mount it at the
     # push endpoint path (<tt>/ssf/push</tt> by default). +POST+ with the SET as body
-    # (<tt>application/secevent+jwt</tt>), any other method is answered with 405. The body is read
-    # up to one byte beyond EasySsf::MAX_SET_SIZE; the response carries the status of
+    # (<tt>application/secevent+jwt</tt>), any other method is answered with 405. The
+    # +Authorization+ header is checked before the body is read where the endpoint can tell the
+    # expected one without the SET (PushHandler#authenticate); the body is read up to one byte
+    # beyond EasySsf::MAX_SET_SIZE; the response carries the status of
     # PushHandler#handle and, with an error document, the +content-type+ and +content-language+
     # headers of RFC 8935. The counterpart of +push_app+ (ASGI) and +push_wsgi_app+ (WSGI) of the
     # Python port; no runner is needed, the SET is handled on the thread of the request.
@@ -24,8 +26,11 @@ module EasySsf
       # The PushHandler the requests go to.
       attr_reader :push_handler
 
-      # +push_handler+ is the PushHandler of the receiver, or anything that responds to
-      # <tt>handle(authorization_header, body)</tt> and returns a PushResponse.
+      # +push_handler+ is a PushEndpoint: the endpoint for all transmitters,
+      # <tt>receiver.push_handler</tt>, or the one of a single transmitter,
+      # <tt>receiver.push_handler_for(name)</tt>; or anything that responds to
+      # <tt>handle(authorization_header, body)</tt> and returns a PushResponse. One that responds
+      # to <tt>authenticate(authorization_header)</tt> as well is asked before the body is read.
       def initialize(push_handler)
         raise ArgumentError, "a push handler responds to handle, #{push_handler.class.name} does not" unless
           push_handler.respond_to?(:handle)
@@ -37,7 +42,11 @@ module EasySsf
       def call(env)
         return respond(METHOD_NOT_ALLOWED, { "allow" => "POST" }, "") unless env["REQUEST_METHOD"] == "POST"
 
-        response = @push_handler.handle(env["HTTP_AUTHORIZATION"], read_body(env))
+        authorization = env["HTTP_AUTHORIZATION"]
+        # before the body is read: a caller without the expected header does not make the
+        # endpoint read up to MAX_SET_SIZE
+        response = @push_handler.authenticate(authorization) if @push_handler.respond_to?(:authenticate)
+        response = @push_handler.handle(authorization, read_body(env)) if response.nil?
         content = response.body_bytes
         return respond(response.status, {}, "") if content.nil?
 

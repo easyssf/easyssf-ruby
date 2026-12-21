@@ -64,7 +64,9 @@ class RevocationTest < Minitest::Test
     token = EasySsf::EventToken.from_claims(set_claims)
 
     refute_nil token
-    EasySsf::EventContext.new(token, EasySsf::DeliveryMethod::PUSH)
+    # the test transmitter is an SSF service next to the identity provider that issues the
+    # tokens: it is given the issuer of that
+    EasySsf::EventContext.new(token, EasySsf::DeliveryMethod::PUSH, [IDP])
   end
 
   def revoke(transmitter, store, event_type, subject, handler = nil)
@@ -148,13 +150,62 @@ class RevocationTest < Minitest::Test
     assert store.session_revoked?(IDP, "s3")
   end
 
-  def test_identifier_of_another_issuer_is_revoked_at_that_issuer
+  def test_identifier_of_a_further_issuer_of_the_transmitter_is_revoked_at_that_issuer
     transmitter = TestTransmitter.new
     store = InMemoryTokenRevocationStore.new
-    revoke(transmitter, store, "CaepSessionRevoked", Subjects.iss_sub("https://third.example", "carol"))
+    revoke(transmitter, store, "CaepSessionRevoked", Subjects.iss_sub(IDP, "alice"))
+    # an identifier without issuer is one of the transmitter itself
+    revoke(transmitter, store, "CaepSessionRevoked", Subjects.opaque("bob"))
 
-    refute_nil store.subject_revoked_at("https://third.example", "carol")
-    assert_nil store.subject_revoked_at(transmitter.issuer, "carol")
+    assert revoked?(store, claims(IDP, "alice")), "alice at the further issuer"
+    refute revoked?(store, claims(transmitter.issuer, "alice"))
+    assert revoked?(store, claims(transmitter.issuer, "bob")), "bob at the transmitter"
+    refute revoked?(store, claims(IDP, "bob"))
+  end
+
+  def test_subject_of_an_issuer_the_transmitter_is_not_responsible_for_revokes_nothing
+    transmitter = TestTransmitter.new
+    store = InMemoryTokenRevocationStore.new
+    log = StringIO.new
+    handler = TokenRevocationHandler.new(store, logger: Logger.new(log))
+    other = "https://other-tenant.example"
+    revoke(transmitter, store, "CaepSessionRevoked", Subjects.iss_sub(other, "alice"), handler)
+    revoke(
+      transmitter, store, "CaepSessionRevoked",
+      Subjects.complex_subject(user: Subjects.iss_sub(other, "alice"), session: Subjects.opaque("s1")), handler
+    )
+    revoke(
+      transmitter, store, "CaepSessionRevoked",
+      Subjects.complex_subject(session: Subjects.iss_sub(other, "s1")), handler
+    )
+
+    assert_equal 0, store.size, "the transmitter revoked tokens of an issuer it is not responsible for"
+    assert_equal 3, log.string.scan("not responsible").size
+  end
+
+  def test_user_event_revokes_all_tokens_of_the_user_even_if_its_subject_names_a_session
+    transmitter = TestTransmitter.new
+    store = InMemoryTokenRevocationStore.new
+    handler = TokenRevocationHandler.new(store, user_event_types: ["CaepCredentialChange"])
+    subject = Subjects.complex_subject(user: Subjects.iss_sub(IDP, "alice"), session: Subjects.opaque("s1"))
+    revoke(transmitter, store, "CaepCredentialChange", subject, handler)
+    before = now - 60
+
+    assert revoked?(store, claims(IDP, "alice", "s2", issued_at: before)), "the other sessions of the user as well"
+    refute revoked?(store, claims(IDP, "bob", "s3", issued_at: before))
+  end
+
+  def test_user_event_that_only_names_a_session_revokes_that_session
+    transmitter = TestTransmitter.new
+    store = InMemoryTokenRevocationStore.new
+    handler = TokenRevocationHandler.new(store, user_event_types: ["CaepCredentialChange"])
+    revoke(
+      transmitter, store, "CaepCredentialChange",
+      Subjects.complex_subject(session: Subjects.iss_sub(IDP, "s1")), handler
+    )
+
+    assert revoked?(store, claims(IDP, "alice", "s1")), "the session the subject names"
+    refute revoked?(store, claims(IDP, "alice", "s2")), "and only that"
   end
 
   def test_ignores_other_events_and_subjects_without_session_or_subject
@@ -360,5 +411,59 @@ class RevocationTest < Minitest::Test
     assert_equal [204, {}, []], middleware.call(env)
     assert_equal 1, seen.size
     assert_same env, seen.first
+  end
+
+  def test_expired_revocations_are_removed_now_and_then_not_with_every_revocation
+    clock = EasySsf::Testing::ManualClock.new
+    store = InMemoryTokenRevocationStore.new(ttl: 600, clock: clock)
+    store.revoke_session(IDP, "s1")
+    store.revoke_subject(IDP, "alice", clock.now)
+    clock.advance(601)
+    # expired: no longer answered, although still in memory
+    refute revoked?(store, claims(IDP, "alice", "s1"))
+    store.revoke_session(IDP, "s2")
+
+    assert_equal 1, store.size, "the expired ones are removed with the revocation that follows"
+    # not again within a minute
+    clock.advance(541)
+    store.revoke_session(IDP, "s3")
+    clock.advance(30)
+    store.revoke_session(IDP, "s4")
+    clock.advance(20)
+    store.revoke_session(IDP, "s5")
+
+    assert_equal 4, store.size, "s2 expired and stays until the next cleanup"
+    clock.advance(15)
+    store.revoke_session(IDP, "s6")
+
+    assert_equal 4, store.size, "s2 removed a minute after the last cleanup"
+  end
+
+  def test_expired_revocation_that_was_not_removed_yet_does_not_count_for_a_revocation_that_follows
+    clock = EasySsf::Testing::ManualClock.new
+    store = InMemoryTokenRevocationStore.new(ttl: 600, clock: clock)
+    late = clock.now + 3600
+    store.revoke_subject(IDP, "alice", late)
+    # a revocation that is still valid is not shortened by an event delivered late
+    early = clock.now - 3600
+    store.revoke_subject(IDP, "alice", early)
+
+    assert_equal late, store.subject_revoked_at(IDP, "alice")
+    # keep the cleanup away: it ran a moment ago when the revocation expires
+    clock.advance(570)
+    store.revoke_session(IDP, "s1")
+    clock.advance(40)
+    store.revoke_subject(IDP, "alice", early)
+
+    assert_equal early, store.subject_revoked_at(IDP, "alice"), "the expired revocation counted"
+  end
+
+  def test_many_revocations_at_once_do_not_go_through_all_revocations_each_time
+    store = InMemoryTokenRevocationStore.new(ttl: 3600)
+    started = now
+    50_000.times { |i| store.revoke_subject(IDP, "user-#{i}", started) }
+
+    assert_equal 50_000, store.size
+    assert_operator now - started, :<, 5
   end
 end

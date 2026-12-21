@@ -30,17 +30,17 @@ class SessionTest < Minitest::Test
       @terminated = []
     end
 
-    def terminate_sessions(subject)
+    def terminate_sessions(subject, issuers)
       @terminated << subject
       before = @logged_in.size
-      @logged_in = @logged_in.reject { |claims| EasySsf.subject_matches?(subject, claims) }
+      @logged_in = @logged_in.reject { |claims| EasySsf.subject_matches_within?(subject, claims, issuers: issuers) }
       before - @logged_in.size
     end
   end
 
   # A terminator whose session store is down.
   class Failing
-    def terminate_sessions(_subject)
+    def terminate_sessions(_subject, _issuers)
       raise "store down"
     end
   end
@@ -61,7 +61,9 @@ class SessionTest < Minitest::Test
     token = EasySsf::EventToken.from_claims(set_claims)
 
     refute_nil token
-    EasySsf::EventContext.new(token, EasySsf::DeliveryMethod::PUSH)
+    # the test transmitter is an SSF service next to the identity provider that issues the
+    # tokens: it is given the issuer of that
+    EasySsf::EventContext.new(token, EasySsf::DeliveryMethod::PUSH, [IDP])
   end
 
   def login_and_handle(transmitter, sessions, event_type, sub_id)
@@ -154,7 +156,8 @@ class SessionTest < Minitest::Test
 
   def test_callable_terminator_runs_on_the_calling_thread
     seen = []
-    terminate = lambda do |subject|
+    terminate = lambda do |subject, issuers|
+      assert_equal [IDP], issuers
       seen << [Thread.current, subject]
       7
     end
@@ -162,28 +165,57 @@ class SessionTest < Minitest::Test
 
     assert_instance_of EasySsf::SessionTerminatorFunc, terminator
     assert_respond_to terminator, :terminate_sessions
-    assert_equal 7, terminator.terminate_sessions(subject(Subjects.opaque("s1")))
+    assert_equal 7, terminator.terminate_sessions(subject(Subjects.opaque("s1")), [IDP])
     assert_same Thread.current, seen[0][0]
     assert_equal "s1", seen[0][1].opaque_id
   end
 
   def test_as_session_terminator_takes_a_terminator_or_a_callable
-    terminator = EasySsf.as_session_terminator(->(_subject) { 1 })
+    terminator = EasySsf.as_session_terminator(->(_subject, _issuers) { 1 })
 
-    assert_equal 1, terminator.terminate_sessions(subject(Subjects.opaque("s1")))
+    assert_equal 1, terminator.terminate_sessions(subject(Subjects.opaque("s1")), [IDP])
     sessions = Sessions.new
 
     assert_same sessions, EasySsf.as_session_terminator(sessions)
     assert_raises(ArgumentError) { EasySsf.as_session_terminator(42) }
     # a callable is a terminator for the handler as well
     logged_out = []
-    handler = SessionTerminationHandler.new(lambda { |subject|
+    handler = SessionTerminationHandler.new(lambda { |subject, _issuers|
       logged_out << subject.sub
       1
     })
     handler.handle(context(TestTransmitter.new.set_claims("CaepSessionRevoked", Subjects.iss_sub(IDP, "alice"))))
 
     assert_equal ["alice"], logged_out
+  end
+
+  # A terminator written for 0.8, which took the subject only.
+  class Of08
+    def terminate_sessions(_subject)
+      0
+    end
+  end
+
+  # Python refuses with a TypeError; a wrong argument of the programmer is an ArgumentError here.
+  # A Proc is refused as well: it would drop the issuers without a word.
+  def test_refuses_terminator_that_does_not_take_the_issuers
+    # a terminator written for 0.8 took the subject only: it would match subjects without issuer
+    # across issuers, so it is refused when the receiver is built, not when the first event arrives
+    of_zero_eight = ->(_subject) { 0 }
+
+    assert_match(/issuers/, assert_raises(ArgumentError) { EasySsf.as_session_terminator(of_zero_eight) }.message)
+    assert_match(/issuers/, assert_raises(ArgumentError) { SessionTerminationHandler.new(of_zero_eight) }.message)
+    assert_match(/issuers/, assert_raises(ArgumentError) do
+      SessionTerminationHandler.new(proc { |_subject|
+        0
+      })
+    end.message)
+    assert_match(/issuers/, assert_raises(ArgumentError) { SessionTerminationHandler.new(Of08.new) }.message)
+    # what takes both is taken: a Proc, a Method, optional and rest arguments
+    [proc { |_subject, _issuers| 0 }, ->(_subject, _issuers = nil) { 0 }, ->(*_arguments) { 0 },
+     Sessions.new.method(:terminate_sessions)].each do |terminator|
+      assert_instance_of EasySsf::SessionTerminatorFunc, EasySsf.as_session_terminator(terminator)
+    end
   end
 
   def test_describe_subject
@@ -332,5 +364,81 @@ class SessionTest < Minitest::Test
   def test_numeric_claims_compare_as_text
     assert matches?(subject(Subjects.opaque("42")), { "sub" => 42 })
     assert matches?(subject(Subjects.iss_sub(IDP, "42")), { "iss" => IDP, "sub" => 42.0 })
+  end
+
+  # issuer scoping, SsfSessionTerminationEventHandlerTests and SsfSubjectClaimsMatcherTests
+
+  OTHER_TENANT = "https://other-tenant.example"
+
+  def terminated_by(transmitter, sessions, sub_id, logger: nil)
+    before = sessions.logged_in.size
+    handler = SessionTerminationHandler.new(sessions, logger: logger)
+    handler.handle(context(transmitter.set_claims("CaepSessionRevoked", sub_id)))
+    before - sessions.logged_in.size
+  end
+
+  def test_subject_of_an_issuer_the_transmitter_is_not_responsible_for_terminates_nothing
+    transmitter = TestTransmitter.new
+    sessions = Sessions.new([claims(OTHER_TENANT, "alice", "s1")])
+    [
+      Subjects.iss_sub(OTHER_TENANT, "alice"),
+      user_and_session(Subjects.iss_sub(OTHER_TENANT, "alice"), Subjects.opaque("s1")),
+      Subjects.complex_subject(session: Subjects.iss_sub(OTHER_TENANT, "s1"))
+    ].each do |sub_id|
+      log = StringIO.new
+
+      assert_equal 0, terminated_by(transmitter, sessions, sub_id, logger: Logger.new(log)), sub_id.inspect
+      assert_empty sessions.terminated, "the terminator was asked for #{sub_id}"
+      assert_includes log.string, "not responsible"
+    end
+  end
+
+  def test_sessions_are_terminated_within_the_issuers_of_the_transmitter
+    transmitter = TestTransmitter.new
+    # alice of the identity provider the transmitter speaks for, and alice of another tenant,
+    # with the same email address and a session identifier that happens to be the same
+    mine = { "iss" => IDP, "sub" => "alice", "sid" => "s1", "email" => "alice@example.com" }
+    theirs = { "iss" => OTHER_TENANT, "sub" => "alice", "sid" => "s1", "email" => "alice@example.com" }
+    anonymous = { "sub" => "alice", "sid" => "s1", "email" => "alice@example.com" }
+    [
+      Subjects.email("alice@example.com"), Subjects.opaque("s1"), Subjects.opaque("alice"),
+      Subjects.complex_subject(session: Subjects.opaque("s1"))
+    ].each do |sub_id|
+      sessions = Sessions.new([mine, theirs, anonymous])
+
+      assert_equal 1, terminated_by(transmitter, sessions, sub_id), sub_id.inspect
+      assert_equal [theirs, anonymous], sessions.logged_in, sub_id.inspect
+    end
+  end
+
+  def test_subject_of_a_further_issuer_of_the_transmitter_terminates_its_sessions
+    transmitter = TestTransmitter.new
+    sessions = Sessions.new(
+      [claims(IDP, "alice", "s1"), claims(transmitter.issuer, "alice", "s2"), claims(OTHER_TENANT, "alice", "s3")]
+    )
+
+    assert_equal 1, terminated_by(transmitter, sessions, Subjects.iss_sub(IDP, "alice"))
+    assert_equal 1, terminated_by(transmitter, sessions, Subjects.iss_sub(transmitter.issuer, "alice"))
+    assert_equal [claims(OTHER_TENANT, "alice", "s3")], sessions.logged_in
+  end
+
+  def test_subject_matches_only_users_and_sessions_of_the_given_issuers
+    alice = { "iss" => IDP, "sub" => "alice", "sid" => "s1", "email" => "alice@example.com" }
+    # claims that do not tell their issuer never match within issuers
+    no_issuer = { "sub" => "alice", "sid" => "s1", "email" => "alice@example.com" }
+    [
+      Subjects.email("alice@example.com"), Subjects.opaque("alice"), Subjects.opaque("s1"),
+      Subjects.iss_sub(IDP, "alice"), Subjects.complex_subject(session: Subjects.opaque("s1")),
+      Subjects.scim("/Users/42", external_id: "alice")
+    ].each do |identifier|
+      s = subject(identifier)
+
+      assert EasySsf.subject_matches_within?(s, alice, issuers: [IDP]), "for #{identifier}"
+      assert EasySsf.subject_matches_within?(s, alice, issuers: [OTHER_TENANT, IDP]), "for #{identifier}"
+      assert EasySsf.subject_matches_within?(s, alice, issuers: nil), "for #{identifier}"
+      refute EasySsf.subject_matches_within?(s, alice, issuers: [OTHER_TENANT]), identifier.inspect
+      refute EasySsf.subject_matches_within?(s, alice, issuers: []), identifier.inspect
+      refute EasySsf.subject_matches_within?(s, no_issuer, issuers: [IDP]), identifier.inspect
+    end
   end
 end

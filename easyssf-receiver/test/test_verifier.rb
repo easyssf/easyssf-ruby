@@ -1,6 +1,8 @@
 # frozen_string_literal: true
 
 require "test_helper"
+require "logger"
+require "stringio"
 require "easy_ssf/receiver"
 require "easy_ssf/testing"
 
@@ -14,8 +16,9 @@ class VerifierTest < Minitest::Test
   AUDIENCE = EasySsf::Testing::AUDIENCE
   JWKS_PATH = "/realms/test/protocol/openid-connect/certs"
 
+  # The options of the tests; the warning about ES256 stays out of the output of the tests.
   def options
-    EasySsf.default_verifier_options.with(expected_audiences: [AUDIENCE])
+    EasySsf.default_verifier_options.with(expected_audiences: [AUDIENCE], logger: Logger.new(File::NULL))
   end
 
   def verifier_with(transmitter, options)
@@ -92,7 +95,9 @@ class VerifierTest < Minitest::Test
     claims = transmitter.set_claims("CaepSessionRevoked", alice(transmitter))
     encoded_set = sign_with(transmitter.key, "RS512", SECEVENT_JWT_TYPE, claims)
 
-    assert_equal ErrorCode::INVALID_KEY, code(verifier(transmitter), encoded_set)
+    rs256 = options.with(accepted_algorithms: ["RS256"])
+
+    assert_equal ErrorCode::INVALID_KEY, code(verifier_with(transmitter, rs256), encoded_set)
     accepting = options.with(accepted_algorithms: %w[RS256 RS512])
     verifier_with(transmitter, accepting).verify(encoded_set)
     ps = sign_with(transmitter.key, "PS256", SECEVENT_JWT_TYPE, claims)
@@ -514,5 +519,66 @@ class VerifierTest < Minitest::Test
 
     assert_equal ErrorCode::INVALID_AUDIENCE, code(routing, one.sign_set(claims)), "verified by the verifier of two"
     assert_equal [one.issuer, two.issuer].sort, routing.issuers.sort
+  end
+
+  # The warning names ES256 only: this port has no EdDSA (see SUPPORTED_ALGORITHMS).
+  def test_accepts_rsa_and_the_larger_curves_by_default
+    transmitter = TestTransmitter.new
+    claims = transmitter.set_claims("CaepSessionRevoked", alice(transmitter))
+
+    assert_equal EasySsf::DEFAULT_ACCEPTED_ALGORITHMS, EasySsf.default_verifier_options.accepted_algorithms
+    %w[RS256 RS384 RS512 PS256 PS384 PS512].each do |algorithm|
+      verifier(transmitter).verify(sign_with(transmitter.key, algorithm, SECEVENT_JWT_TYPE, claims))
+    end
+    p384 = ec_key("secp384r1", "ec")
+    transmitter.publish_jwks(p384)
+    verifier(transmitter).verify(sign_with(p384, "ES384", SECEVENT_JWT_TYPE, claims))
+    # the algorithms on 256-bit curves are being deprecated: only when asked for, with a warning
+    p256 = ec_key("prime256v1", "ec")
+    transmitter.publish_jwks(p256)
+    es256 = sign_with(p256, "ES256", SECEVENT_JWT_TYPE, claims)
+
+    assert_equal ErrorCode::INVALID_KEY, code(verifier(transmitter), es256)
+    log = StringIO.new
+    logging = options.with(logger: Logger.new(log))
+    asked = verifier_with(transmitter, logging.with(accepted_algorithms: %w[RS256 ES256]))
+    asked.verify(es256)
+
+    assert_includes log.string, "256-bit elliptic curves"
+    assert_includes log.string, "algorithms=ES256"
+    log.truncate(0)
+    verifier_with(transmitter, logging.with(accepted_algorithms: %w[RS256 ES384]))
+
+    assert_empty log.string
+  end
+
+  def test_rejects_set_with_a_jti_the_stores_cannot_keep
+    transmitter = TestTransmitter.new
+    claims = transmitter.set_claims("CaepSessionRevoked", alice(transmitter))
+    claims["jti"] = "a" * EasySsf::MAX_JTI_LENGTH
+    verifier(transmitter).verify(transmitter.sign_set(claims))
+    claims["jti"] = "a" * (EasySsf::MAX_JTI_LENGTH + 1)
+    rejected = assert_raises(RejectedError) { verifier(transmitter).verify(transmitter.sign_set(claims)) }
+
+    assert_includes rejected.message, "255"
+    assert_equal ErrorCode::INVALID_REQUEST, rejected.code
+  end
+
+  def test_knows_its_issuer_only
+    transmitter = TestTransmitter.new
+    v = verifier(transmitter)
+
+    assert_kind_of EasySsf::KnowsIssuer, v
+    assert v.knows_issuer?(transmitter.issuer)
+    refute v.knows_issuer?("https://other.example")
+    refute v.knows_issuer?("")
+    refute v.knows_issuer?(nil)
+    routing = IssuerRoutingVerifier.new({ transmitter.issuer => v })
+
+    assert_kind_of EasySsf::KnowsIssuer, routing
+    assert routing.knows_issuer?(transmitter.issuer)
+    refute routing.knows_issuer?("https://other.example")
+    refute routing.knows_issuer?("")
+    refute routing.knows_issuer?(nil)
   end
 end

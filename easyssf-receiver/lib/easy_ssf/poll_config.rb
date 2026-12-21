@@ -17,6 +17,9 @@ module EasySsf
     setting :long_polling, :boolean, false
     # How long the transmitter holds a request, 30 seconds by default.
     setting :long_polling_hold, :duration, 30
+    # Takes an empty body and a JSON object without +sets+ for a poll response without SETs, for a
+    # transmitter that answers that way against RFC 8936, section 2.3; +false+ by default.
+    setting :allow_empty_response, :boolean, false
     # How the poller backs off on 429 and +Retry-After+, a RateLimitConfig.
     setting :rate_limit, RateLimitConfig
   end

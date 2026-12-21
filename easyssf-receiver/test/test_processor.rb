@@ -500,4 +500,49 @@ class ProcessorTest < Minitest::Test
     assert_predicate processing.value, :handled?
     assert_empty(Thread.list.select { |thread| thread.name == "easyssf-claim-renewal" })
   end
+
+  def test_issuer_of_a_rejected_set_is_only_reported_if_it_is_a_transmitter_of_the_receiver
+    transmitter = TestTransmitter.new
+    metrics = RecordingMetrics.new
+    p = Processor.new(verifier(transmitter), options: quiet(metrics: metrics))
+    # rejected, of the transmitter: its issuer
+    claims = transmitter.set_claims("CaepSessionRevoked", alice(transmitter))
+    claims["aud"] = "https://another-receiver.example"
+    rejected = assert_raises(RejectedError) { p.process(transmitter.sign_set(claims), PUSH) }
+
+    assert_equal ErrorCode::INVALID_AUDIENCE, rejected.code
+    # rejected, with an issuer anyone can make up: no transmitter
+    claims["iss"] = "https://made-up.example/#{EasySsf.new_jti}"
+    rejected = assert_raises(RejectedError) { p.process(transmitter.sign_set(claims), PUSH) }
+
+    assert_equal ErrorCode::INVALID_ISSUER, rejected.code
+    assert_raises(RejectedError) { p.process("garbage", PUSH) }
+    # no transmitter is nil here, "" in the Python port
+    assert_equal [transmitter.issuer, nil, nil], metrics.sets.map(&:first)
+  end
+
+  def test_verifier_that_does_not_know_its_issuers_counts_rejected_sets_for_no_transmitter
+    transmitter = TestTransmitter.new
+    metrics = RecordingMetrics.new
+    inner = verifier(transmitter)
+    wrapping = Object.new
+    wrapping.define_singleton_method(:verify) { |encoded_set| inner.verify(encoded_set) }
+    p = Processor.new(wrapping, options: quiet(metrics: metrics))
+    claims = transmitter.set_claims("CaepSessionRevoked", alice(transmitter))
+    claims["aud"] = "https://another-receiver.example"
+
+    assert_raises(RejectedError) { p.process(transmitter.sign_set(claims), PUSH) }
+    assert_nil metrics.sets[0][0]
+  end
+
+  def test_handlers_are_told_the_issuers_the_transmitter_is_responsible_for
+    transmitter = TestTransmitter.new
+    recorder = Recorder.new
+    idp = "https://idp.example"
+    p = processor(transmitter, recorder, options: quiet(subject_issuers: ->(_issuer) { [idp] }))
+    p.process(transmitter.set("CaepSessionRevoked", alice(transmitter)), POLL)
+
+    assert_equal [transmitter.issuer, idp], recorder.contexts[0].subject_issuers
+    assert_same POLL, recorder.contexts[0].delivery_method
+  end
 end

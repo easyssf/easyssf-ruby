@@ -60,15 +60,18 @@ module OidcClient
     end
 
     # EasySsf::SessionTerminator: ends the sessions whose user the subject of the event names, as
-    # the event arrives, and returns how many. EasySsf.subject_matches? compares the subject with
-    # the claims of the ID token the user logged in with: the +sid+ for a session, +iss+ and
-    # +sub+ (or +email+) for a user.
-    def terminate_sessions(subject)
+    # the event arrives, and returns how many. EasySsf.subject_matches_within? compares the subject
+    # with the claims of the ID token the user logged in with: the +sid+ for a session, +iss+ and
+    # +sub+ (or +email+) for a user, among the sessions of users of the +issuers+ the transmitter
+    # of the event is responsible for: a subject that names no issuer, an email address for
+    # instance, does not end the session of a user of another identity provider.
+    def terminate_sessions(subject, issuers)
       @lock.synchronize do
         before = @sessions.size
         @sessions.delete_if do |_id, session|
           user = session.user
-          !user.nil? && EasySsf.subject_matches?(subject, user.claims, name: user.username)
+          !user.nil? &&
+            EasySsf.subject_matches_within?(subject, user.claims, name: user.username, issuers: issuers)
         end
         before - @sessions.size
       end

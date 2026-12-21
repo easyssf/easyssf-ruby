@@ -41,8 +41,9 @@ A receiver that registers its stream or polls is started as well: `receiver.star
 application starts, `receiver.close` when it stops, or `EasySsf::Rack.start(receiver)` for both.
 See [Rack](#rack), [Rails](#rails) and [Sinatra](#sinatra).
 
-Version 0.9.0.dev: the version follows the other easyssf libraries, and below 1.0 a release may
-break the API when the [CHANGELOG](CHANGELOG.md) says so. Ruby 3.3 or later, Apache-2.0. What the
+Version 0.9.0.dev, at feature parity with [easyssf 0.9.0 for Java](https://github.com/easyssf/easyssf):
+the version follows the other easyssf libraries, and below 1.0 a release may break the API when
+the [CHANGELOG](CHANGELOG.md) says so. Ruby 3.3 or later, Apache-2.0. What the
 port lacks compared to the Java and Python libraries is listed under
 [Compatibility with the other ports](#compatibility-with-the-other-ports).
 
@@ -72,8 +73,12 @@ keys, as `JSON.parse` returns them.
   `exp` and a JWT library's claim validation is made for access tokens.
 - **Caches the JWK Set** and fetches it again when a SET names a key it does not know, rate
   limited so that bogus SETs cannot make the receiver flood the transmitter.
-- Accepts only asymmetric signature algorithms (`RS256` by default; `RS*`, `PS*` and `ES*` can be
-  configured) and RSA keys of at least 2048 bits. Ed25519 (`EdDSA`) is not supported yet.
+- Accepts only asymmetric signature algorithms, by default `RS256`, `RS384`, `RS512`, `PS256`,
+  `PS384`, `PS512`, `ES384` and `ES512`, and RSA keys of at least 2048 bits. `ES256`, on a 256-bit
+  elliptic curve, which is being deprecated for JOSE, is accepted when
+  `set-validation.accepted-algorithms` lists it, with a warning. Ed25519 (`EdDSA`) is not
+  supported yet. A `jti` of more than 255 characters, which the database stores of the other ports
+  could not keep, is rejected.
 - Resolves **subjects** (RFC 9493): every simple format, complex subjects, aliases, the `scim`
   format, and the conventions of early SSF drafts and of Keycloak behind explicit modes.
 - Knows the **event types** of SSF, CAEP, RISC and SCIM Events (RFC 9967) by URI and by alias
@@ -86,11 +91,15 @@ keys, as `JSON.parse` returns them.
   is taken over; the instance that took it over is the one that records and acknowledges it, a
   late instance whose handlers outlived the lease answers `503`), hands verified events to the
   handlers, answers `202`, `400` with an error document, `401`, `413`, `500` or `503`. The
-  handlers run on the thread of the request, and an exception in one is a failed handler.
+  handlers run on the thread of the request, and an exception in one is a failed handler. The
+  header is checked before the body is read; with several transmitters every one can have an
+  **endpoint of its own** (`push.endpoints`), which knows its header without reading the SET.
 - **Polls for SETs** (RFC 8936): short or long polling, acknowledgements and error reports ride on
   the next request and wait in a `PollAckStore` until it succeeded, invalid SETs are reported with
   their error code, `Retry-After` and `429` are honoured, the acknowledgements owed are flushed on
-  shutdown.
+  shutdown, batch after batch. An answer that is not a poll response (no `sets` object, RFC 8936,
+  section 2.3) fails the poll instead of passing for "no SETs", unless
+  `poll.allow-empty-response` says otherwise.
 - **Discovers the transmitter** from its `.well-known/ssf-configuration`, at the SSF location and
   at the one OpenID providers tend to use, and holds its issuer and endpoints to `https` unless a
   loopback address or `allow-insecure-http` says otherwise.
@@ -99,12 +108,17 @@ keys, as `JSON.parse` returns them.
   and the poll endpoint from it, refuses every stream the transmitter returns with another issuer,
   validates **verification events** by stream and state, and deletes the stream on shutdown when
   asked. The management and poll endpoints are called with a fixed token or one obtained with the
-  **client credentials grant**, renewed ahead of its expiry and after a `401`.
+  **client credentials grant**, renewed ahead of its expiry and after a `401`. The client
+  authenticates with its secret, with a JWT it signs (`private_key_jwt`), with a JWT of its
+  platform (a Kubernetes service account token, say) or with its TLS client certificate (RFC
+  8705), see [Authenticating without a secret](#authenticating-without-a-secret).
 - **Revokes access tokens and sessions**: `session-revoked` events fill a `TokenRevocationStore`;
   `EasySsf::Rack::RevocationMiddleware`, `EasySsf::Rack.revocation_guard` and
   `EasySsf.reject_if_revoked` reject tokens with that `sid` or that `sub` issued up to the event.
-  A `SessionTerminator` ends server-side sessions as the event arrives; `EasySsf.subject_matches?`
-  tells which sessions belong to the subject of an event, `scim` subjects included.
+  A `SessionTerminator` ends server-side sessions as the event arrives;
+  `EasySsf.subject_matches_within?` tells which sessions belong to the subject of an event, `scim`
+  subjects included. Both act **only within the issuers the transmitter of the event is
+  responsible for**, see [The issuers of a transmitter](#the-issuers-of-a-transmitter).
 - **Keeps its state behind three store interfaces**, `JtiDedupStore`, `TokenRevocationStore` and
   `PollAckStore`: in memory by default, replaceable by implementations over the data store of the
   application, so that a SET pushed to one instance is handled once and acknowledged by whichever
@@ -252,6 +266,11 @@ doubling up to five seconds or the `Retry-After` the transmitter sends
 turns it off). Poll requests are not retried: the poller has its interval and pauses on
 `Retry-After`. The stream registrar keeps retrying a failed registration regardless.
 
+A `401` from the stream management or poll endpoint makes the receiver drop its cached access
+token and try once more, but only if it then has something else to send: a token obtained with the
+client credentials grant is renewed, a configured `transmitter-access-token` is not sent a second
+time to be refused again.
+
 Every endpoint of a transmitter, configured or taken from its metadata or stream, must use
 `https`, or `http` on loopback (`allow-insecure-http` lifts that, for development only); the poll
 endpoint is checked before every request that carries the access token, also the one that flushes
@@ -303,14 +322,21 @@ keyword arguments and accessors in snake_case with durations in seconds:
 | `transmitter-jwks-url` | from metadata | Skips metadata discovery for the keys when set. |
 | `allow-insecure-http` | `false` | Accepts `http` for the transmitter issuer and the endpoints it publishes on any host, with a warning on startup. For development only. |
 | `expected-audience` | | Every SET must contain it in `aud`. Without it, the audience of the stream the receiver registers or looks up is used, and SETs that arrive before the stream is known are left for redelivery (503). Without either the configuration is invalid, unless `set-validation.allow-any-audience` is set. |
+| `subject-issuers` | | Issuers the transmitter is responsible for besides its own: its events only take effect on the sessions and access tokens of users of these issuers. To set when the transmitter is not the identity provider that issues the tokens, see [The issuers of a transmitter](#the-issuers-of-a-transmitter). |
 | `delivery-method` | `push` | `push` or `poll`. |
 | `transmitter-access-token` | | Static access token for stream management and polling. |
 | `headers.<name>` | | Headers sent with every call to the transmitter, metadata and keys included (an API key, a tenant). |
 | `oauth2.token-uri` | | Token endpoint for the client credentials grant. |
-| `oauth2.client-id` | | Required with `token-uri` unless `transmitter-access-token` is set. |
-| `oauth2.client-secret` | | |
+| `oauth2.client-id` | | Required with `token-uri` unless `transmitter-access-token` is set; optional with `client-assertion`. |
+| `oauth2.client-secret` | | No secret with `tls-client-auth`, `private-key-jwt` and `client-assertion`. |
 | `oauth2.scopes` | | List of scopes to request. |
-| `oauth2.client-authentication-method` | `client_secret_basic` | `client_secret_basic` or `client_secret_post`. |
+| `oauth2.client-authentication-method` | `client_secret_basic` | `client_secret_basic`, `client_secret_post`, `private-key-jwt`, `client-assertion` or `tls-client-auth`, see [Authenticating without a secret](#authenticating-without-a-secret). The names are accepted with `-` or `_`. |
+| `oauth2.private-key-jwt.private-key` | | The RSA or EC private key the client assertion is signed with, PEM: its location (`file:/etc/ssf/receiver.key` or a plain path) or the PEM content. Required with `private-key-jwt`. |
+| `oauth2.private-key-jwt.private-key-password` | | The password of the key, if it is encrypted. |
+| `oauth2.private-key-jwt.key-id` | | The `kid` of the client assertion; none is sent when not set. |
+| `oauth2.private-key-jwt.algorithm` | by the key | `RS256` for an RSA key (or `RS384`, `RS512`, `PS256`, `PS384`, `PS512`), `ES256`, `ES384` or `ES512` by the curve of an EC key. |
+| `oauth2.private-key-jwt.audience` | the token endpoint | The `aud` of the client assertion, for an authorization server that expects its issuer there. |
+| `oauth2.client-assertion.file` | | The file with the JWT of the platform, read for every token request; without it the `client_assertion_provider:` given to `Receiver.new` provides the JWT. |
 | `oauth2.expiry-safety-window` | `30s` | How long before its expiry an access token is renewed, at most a quarter of its lifetime. |
 | `oauth2.additional-parameters.<name>` | | Form parameters sent with the token request in addition to the grant. |
 | `stream.management` | `none` | `receiver` makes the application create or update its stream on startup. |
@@ -325,15 +351,17 @@ keyword arguments and accessors in snake_case with durations in seconds:
 | `poll.max-events` | `100` | SETs per request. |
 | `poll.long-polling` | `false` | Keep one request outstanding that the transmitter holds until SETs are available, instead of polling every `interval`. |
 | `poll.long-polling-hold` | `30s` | How long the transmitter holds a long poll request, agreed with it; the request waits that long plus a margin. |
+| `poll.allow-empty-response` | `false` | Takes a poll response with an empty body or without `sets` for one without SETs, for a transmitter that answers that way against RFC 8936, section 2.3; such an answer fails the poll otherwise. |
 | `poll.rate-limit.fallback-backoff` | `0s` | Pause after a `429` without `Retry-After`; `0s` means the next poll comes at the regular interval. |
 | `poll.rate-limit.max-backoff` | `5m` | Longest pause a `Retry-After` header or the fallback can cause. |
-| `set-validation.accepted-algorithms` | `RS256` | JWS algorithms accepted for SETs; asymmetric ones only (`RS256`, `RS384`, `RS512`, `PS256`, `PS384`, `PS512`, `ES256`, `ES384`, `ES512`). `EdDSA` is a configuration error in this port. |
-| `set-validation.min-rsa-key-size` | `2048` | `0` disables the check. |
+| `set-validation.accepted-algorithms` | `RS256`, `RS384`, `RS512`, `PS256`, `PS384`, `PS512`, `ES384`, `ES512` | JWS algorithms accepted for SETs; asymmetric ones only (`RS256`, `RS384`, `RS512`, `PS256`, `PS384`, `PS512`, `ES256`, `ES384`, `ES512`). `ES256`, on a 256-bit elliptic curve, is being deprecated for JOSE and accepted only when listed, with a warning. `EdDSA` is a configuration error in this port. |
+| `set-validation.min-rsa-key-size` | `2048` | `0` disables the check; `3072` where the transmitter signs with such a key. |
 | `set-validation.require-type-header` | `true` | Requires `typ: secevent+jwt`. |
 | `set-validation.subject-compatibility` | `strict` | Requires the top-level `sub_id` claim of SSF 1.0. `legacy` accepts SETs of transmitters following earlier drafts, which put the subject into the event. |
 | `set-validation.clock-skew` | `1m` | Tolerance for `iat` in the future. |
 | `set-validation.allow-any-audience` | `false` | Accepts SETs with any `aud` when no audience is configured or known from a stream. For a transmitter that sends no `aud` only; with it the receiver also accepts SETs the transmitter issued for other receivers. |
-| `push.endpoint-path` | `/ssf/push` | Where the application mounts the push endpoint (`Receiver#push_endpoint_path`). Read at the root only: one endpoint serves every transmitter. |
+| `push.endpoint-path` | `/ssf/push` | Where the application mounts the push endpoint (`Receiver#push_endpoint_path`). Read at the root only, as it is one for the receiver. |
+| `push.endpoints` | `shared` | `shared`: one endpoint for all transmitters; `per-transmitter`: one for each at the endpoint path followed by its name; `both`. See [A push endpoint per transmitter](#a-push-endpoint-per-transmitter). Read at the root only. |
 | `push.expected-auth-header` | | Exact `Authorization` header value the transmitter must send. |
 | `push.delivery-endpoint-url` | | How the transmitter reaches the push endpoint; required for a stream managed by the receiver with push delivery. |
 | `transmitters.<name>` | | A further transmitter, with the settings from `transmitter-issuer` to `push.delivery-endpoint-url`. |
@@ -351,7 +379,7 @@ keyword arguments and accessors in snake_case with durations in seconds:
 | `dedup.retention` | `168h` | How long a durable store remembers a processed SET. Validated, but not used by the in-memory store, which is bounded by `capacity`. |
 | `revocation.enabled` | `true` | Record revocations and reject tokens of revoked sessions and users. |
 | `revocation.session-event-types` | `CaepSessionRevoked` | Events that revoke the session they name, or the user if they name none. |
-| `revocation.user-event-types` | | Events that revoke the user they name, session or not; `CaepCredentialChange` for cookie sessions. |
+| `revocation.user-event-types` | | Events that revoke all tokens of the user they name issued up to the event, also when the subject names a session as well (a subject that only names a session revokes that); `CaepCredentialChange` or `RiscAccountDisabled` for instance. |
 | `revocation.ttl` | `24h` | How long a revocation is remembered; at least the longest access token or cookie lifetime, or a revoked token is accepted again once the revocation is forgotten. |
 | `session-termination.enabled` | `true` | End server-side sessions through the `session_terminator:` given to `Receiver.new`. |
 | `session-termination.session-event-types` | `CaepSessionRevoked` | Events that terminate the session (or user sessions) of their subject. |
@@ -496,12 +524,13 @@ requiring the rack gem; the header names of its responses are lowercase, as Rack
 
 | | |
 |---|---|
-| `EasySsf::Rack.push_app_for(receiver)` | The push endpoint as a Rack application, to be mounted at `receiver.push_endpoint_path`. `POST` with the SET as body; any other method is answered with `405`. One endpoint serves every configured transmitter. |
+| `EasySsf::Rack.push_app_for(receiver)` | The push endpoints as a Rack application, to be mounted at `receiver.push_endpoint_path`. `POST` with the SET as body; any other method is answered with `405`. By default one endpoint serves every configured transmitter; with `push.endpoints` every transmitter has one below it as well, see [A push endpoint per transmitter](#a-push-endpoint-per-transmitter). |
 | `EasySsf::Rack.health_app(receiver)` | `GET` or `HEAD` answers the health as JSON: `200` while healthy or degraded, `503` when unhealthy. See [Metrics and health](#metrics-and-health). |
 | `EasySsf::Rack::RevocationMiddleware` | Rejects requests whose access token was revoked, for everything behind it. See [Revoking access tokens](#revoking-access-tokens). |
 | `EasySsf::Rack.revocation_guard(receiver) { \|env\| ... }` | The same check as a callable for single routes: `nil` for a request that may pass, the Rack response otherwise. |
 | `EasySsf::Rack.start(receiver)` | `receiver.start`, and `receiver.close` in an `at_exit` hook of the process that called it. Returns the receiver. |
-| `EasySsf::Rack.push_app(push_handler)` | The push endpoint for a `PushHandler` assembled by hand. |
+| `EasySsf::Rack.push_app(push_handler)` | A push endpoint for a `PushHandler` assembled by hand, or for the endpoint of one transmitter (`receiver.push_handler_for(name)`). |
+| `EasySsf::Rack.push_endpoints_app(endpoints)` | Several push endpoints by the path of the request, `receiver.push_endpoints` for instance; any other path is answered with `404`. |
 
 The transmitter authenticates with its `Authorization` header and the SET with its signature, so
 the push route belongs outside the authentication of the application, and outside CSRF protection.
@@ -667,11 +696,17 @@ applications in `config.ru` with `map`, as in [Rack](#rack), works as well.
 optional JSON body, for a framework that is not Rack or a transport that is not HTTP:
 
 ```ruby
-response = receiver.push_handler.handle(authorization_header, body)
+refused = receiver.push_handler.authenticate(authorization_header)
+# if refused: send refused.status and refused.body_bytes without reading the body of the request
+response = refused || receiver.push_handler.handle(authorization_header, body)
 status = response.status      # 202, 400, 401, 413, 500 or 503
 document = response.body_bytes # the error document as JSON, nil without one
 # send document as application/json with Content-Language: en
 ```
+
+`authenticate` is optional, `handle` checks the header as well: called before the body is read, it
+keeps a caller without the expected header from making the endpoint read up to 256 KiB.
+`EasySsf::Rack::PushApp` does so.
 
 `receiver.processor.process(encoded_set, :push)` is the step below: it verifies and handles a SET
 received any other way and raises `RejectedError` (with the RFC 8935 `code`),
@@ -702,8 +737,12 @@ end
 - A SET is acknowledged with the next request once its handlers succeeded. A SET that fails
   verification is reported to the transmitter with its error code (`setErrs`). A SET whose handler
   raised is not acknowledged and comes again.
-- The acknowledgements owed wait in the `PollAckStore`; `stop` and `close` send them with a last
-  request.
+- The acknowledgements owed wait in the `PollAckStore`; `stop` and `close` send them, batch after
+  batch, for five seconds at most.
+- A response has to be a poll response: a JSON object with a `sets` object, empty if there are no
+  SETs (RFC 8936, section 2.3). Anything else fails the poll and shows in the health; for a
+  transmitter that answers a poll without SETs with an empty body or without `sets`, set
+  `poll.allow-empty-response`.
 - A `429` or a `Retry-After` header pauses the poller, for at most `poll.rate-limit.max-backoff`.
 
 With `poll.auto-startup: false` the receiver does not poll by itself; the application calls
@@ -728,6 +767,12 @@ starts without the transmitter. A stream the transmitter returns with another is
 is refused. Until the stream is known, SETs cannot be checked for their audience and are left for
 redelivery.
 
+A stream managed by the receiver with push delivery and a `push.expected-auth-header` is updated
+at the transmitter on every start, unless the transmitter returns that very header in the stream
+configuration: transmitters keep the header to themselves as a rule, and a header that was changed
+since the stream was created would otherwise never reach the transmitter. Expect one `PATCH` of
+the stream per start.
+
 The `StreamClient` of a transmitter calls the management API directly: the status of the stream,
 its subjects, a verification event.
 
@@ -750,13 +795,65 @@ state = transmitter.verification.request_verification(client, stream_id)
 
 `client.streams`, `stream(id)`, `create_stream`, `update_stream`, `replace_stream` and
 `delete_stream` cover the configuration endpoint; a failed call raises `EasySsf::StreamError` with
-the HTTP `status`. A verification event is validated before the handlers see it: it has to name
+the HTTP `status` and, in its message, the error code and description of the error document of the
+transmitter, not the response body as it is, which may echo the `Authorization` header of the push
+endpoint. A verification event is validated before the handlers see it: it has to name
 the stream of the receiver (`invalid_request` otherwise), and while the receiver waits for the
 answer to a verification request, a state the event echoes has to be the one it sent
 (`invalid_state` otherwise). An event with a state nobody asked for is accepted, as some
 transmitters add one to the verification events they initiate;
-`transmitter.verification.reject_unrequested_state = true` rejects it. Handle a verification event
-like any other, with `EasySsf.for_event("SsfStreamVerification")`.
+`transmitter.verification.reject_unrequested_state = true` rejects it. The answer to a verification
+request is waited for five minutes (`transmitter.verification.pending_state_lifetime`, in
+seconds) and for at most 100 requests at a time: with several instances the answer may be pushed
+to another one than the instance that asked, which must not reject the events that follow for
+good. A state that was answered is accepted again for that time, as the SET that answered it is
+delivered again when a handler failed on it. Handle a verification event like any other, with
+`EasySsf.for_event("SsfStreamVerification")`.
+
+## Authenticating without a secret
+
+`easyssf.receiver.oauth2.client-authentication-method` says how the receiver authenticates at the
+token endpoint: `client_secret_basic` (the default) or `client_secret_post` with
+`oauth2.client-secret`, or without a secret:
+
+```yaml
+oauth2:
+  token-uri: https://idp.example/realms/demo/protocol/openid-connect/token
+  client-id: my-app
+  client-authentication-method: private-key-jwt   # RFC 7523
+  private-key-jwt:
+    private-key: file:/etc/ssf/receiver.key        # RSA or EC, PEM; a path or the PEM content
+    # private-key-password: "..."                  # if the key is encrypted
+    key-id: receiver-key                           # optional kid
+    # algorithm: PS256                             # default RS256, or ES256/ES384/ES512 by the curve
+    # audience: https://idp.example/realms/demo    # default the token endpoint
+```
+
+- **`private-key-jwt`** (`private_key_jwt`, OpenID Connect Core 1.0, section 9; RFC 7523): every
+  token request carries a new JWT signed with the key of the receiver, valid for a minute. A key
+  of the curve P-256 is used with a warning, as `ES256` is being deprecated. In code:
+  `EasySsf::ClientCredentialsTokenProvider.with_private_key_jwt`, with `EasySsf.load_private_key`
+  for the key (an `OpenSSL::PKey`).
+- **`client-assertion`**: a JWT the platform issues for the workload, such as the projected
+  service account token of a Kubernetes pod, read from `oauth2.client-assertion.file` with every
+  token request, or provided by the `client_assertion_provider:` given to `Receiver.new`, a
+  `ClientAssertionProvider` or anything that responds to `call`. `client-id` is optional. In code:
+  `ClientCredentialsTokenProvider.with_client_assertion` with a `FileClientAssertionProvider`.
+- **`tls-client-auth`** (`tls_client_auth` and `self_signed_tls_client_auth`, RFC 8705): the
+  client certificate authenticates, the token request names the client with `client_id`. The
+  certificate is the one of the `Faraday::Connection` given as `http_client:`; there is no setting
+  for it, as Ruby has no counterpart of Spring's SSL bundles. The same connection calls the
+  transmitter, so certificate-bound access tokens (RFC 8705, section 3) work at the stream
+  management and poll endpoints. In code:
+  `ClientCredentialsTokenProvider.with_tls_client_authentication`.
+
+```ruby
+http_client = Faraday.new(
+  ssl: { client_cert: OpenSSL::X509::Certificate.new(File.read("/etc/ssf/receiver.crt")),
+         client_key: OpenSSL::PKey.read(File.read("/etc/ssf/receiver.key")) }
+)
+receiver = EasySsf::Receiver.new(config, http_client: http_client) # client-authentication-method: tls-client-auth
+```
 
 ## Revoking access tokens
 
@@ -764,7 +861,9 @@ A resource server validates access tokens locally and does not notice when the s
 ends. With `revocation.enabled` (the default) the receiver records what `session-revoked` events
 revoke in its `TokenRevocationStore`: the session an event names (the `sid` of the tokens), or,
 if it names only a user, every token of that user (`sub`) issued up to the time of the event.
-`revocation.user-event-types` lists events that always revoke the user. A revocation is remembered
+`revocation.user-event-types` lists events that always revoke the user. Tokens are revoked at the
+issuer the subject names, else at the transmitter, and only at an issuer
+[the transmitter is responsible for](#the-issuers-of-a-transmitter). A revocation is remembered
 for `revocation.ttl`, which has to cover the longest access token lifetime.
 
 The check comes after your authentication, which validated the token and knows its claims:
@@ -802,14 +901,15 @@ issuer.
 
 An application whose sessions are not access tokens (an OIDC client with a session cookie) gives
 the receiver a `session_terminator:` over its session store: an object with
-`terminate_sessions(subject)` or anything that responds to `call`, returning the number of
-sessions ended. `EasySsf.subject_matches?` compares the subject of an event with the claims of
-the ID token a user logged in with:
+`terminate_sessions(subject, issuers)` or anything that responds to `call` with the two, returning
+the number of sessions ended. `EasySsf.subject_matches_within?` compares the subject of an event
+with the claims of the ID token a user logged in with, among the sessions of users of the issuers
+the transmitter of the event is responsible for:
 
 ```ruby
-terminate_sessions = lambda do |subject|
+terminate_sessions = lambda do |subject, issuers|
   ended = sessions.select do |_id, session|
-    EasySsf.subject_matches?(subject, session.id_token_claims, name: session.username)
+    EasySsf.subject_matches_within?(subject, session.id_token_claims, name: session.username, issuers: issuers)
   end
   ended.each_key { |id| sessions.delete(id) }
   ended.size
@@ -817,6 +917,15 @@ end
 
 receiver = EasySsf::Receiver.new(config, session_terminator: terminate_sessions)
 ```
+
+The `issuers` are those of [the transmitter of the event](#the-issuers-of-a-transmitter). An event
+whose subject names another issuer does not reach the terminator; for the subjects that name none
+(an email address, a session or opaque identifier, a `scim` resource)
+`EasySsf.subject_matches_within?` only matches claims whose `iss` is one of them, so a session of
+a login that does not tell its issuer is not ended. Pass them on: with `EasySsf.subject_matches?`,
+which matches whatever the issuer, a transmitter ends the sessions of the users of another
+identity provider. A terminator that takes the subject only, as before 0.9.0, is refused with an
+`ArgumentError` when the receiver is built.
 
 `easyssf.receiver.session-termination` says which events end which sessions (`CaepSessionRevoked`
 ends the session named, or all sessions of the user if it names none; `CaepCredentialChange` all
@@ -915,7 +1024,9 @@ stores, or a single process that polls next to the web workers that serve the pu
 Further transmitters go under `easyssf.receiver.transmitters.<name>`, each with the settings of a
 transmitter; the one at `easyssf.receiver` is named `default` and may be left out. The issuer of a
 SET selects the transmitter that verifies it, and the one push endpoint authenticates each
-transmitter by its own header:
+transmitter by its own header (or every transmitter gets
+[an endpoint of its own](#a-push-endpoint-per-transmitter)). Each transmitter speaks for its own
+issuer only, see [The issuers of a transmitter](#the-issuers-of-a-transmitter):
 
 ```yaml
 easyssf:
@@ -959,6 +1070,50 @@ end
 receiver = EasySsf::Receiver.new(config, transmitter_customizers: [pin_keys])
 ```
 
+### A push endpoint per transmitter
+
+The shared endpoint of a receiver with several transmitters has to read the SET before it knows
+whose `Authorization` header to expect. `easyssf.receiver.push.endpoints: per-transmitter` gives
+every transmitter that delivers by push an endpoint at the endpoint path followed by its name,
+`/ssf/push/default` and `/ssf/push/<name>`; `both` keeps the shared endpoint as well, and `shared`,
+the default, changes nothing. `receiver.push_endpoints` are the endpoints the setting asks for, by
+their path, and `EasySsf::Rack.push_app_for(receiver)` serves them:
+
+```ruby
+# config.ru: POST /ssf/push and /ssf/push/<name>, 404 otherwise
+map(receiver.push_endpoint_path) { run EasySsf::Rack.push_app_for(receiver) }
+```
+
+The endpoint of a transmitter checks the `expected-auth-header` of that transmitter before it
+reads the body and rejects a valid SET of another transmitter of the receiver with
+`invalid_issuer`; a name that is not the one of a transmitter that pushes is answered with `404`.
+`receiver.push_handler_for(name)` is the endpoint of one transmitter, to mount it elsewhere with
+`EasySsf::Rack.push_app`, `EasySsf::Rack.push_endpoints_app(receiver.push_endpoints)` serves a
+Hash of endpoints by path, and `PushHandler#authenticate_for` and `#handle_for` are what a
+framework adapter calls.
+
+### The issuers of a transmitter
+
+A transmitter is responsible for its own issuer, the `iss` of its SETs: the two ready-made
+handlers only act on the sessions and tokens of that issuer, ignore an event whose subject names
+another, with a warning, and hand the issuers to the `SessionTerminator` for the subjects that
+name none (an email address, a session identifier). The signature of a SET proves who sent it,
+not that the sender is responsible for the subject, which matters as soon as a receiver has more
+than one transmitter, the identity providers of the tenants of an application for instance. If a
+transmitter is not the issuer of the tokens and sessions, an SSF service next to the identity
+provider say, tell the receiver which issuers it is responsible for besides its own:
+
+```yaml
+easyssf:
+  receiver:
+    transmitter-issuer: https://ssf.example
+    subject-issuers: [https://idp.example/realms/demo]
+```
+
+Without that, its events are ignored. Your own handlers find the issuers in
+`context.subject_issuers` and ask `context.subject_issuer?(issuer)`; a receiver assembled by hand
+sets `ProcessorOptions#subject_issuers`.
+
 ## Metrics and health
 
 `metrics:` takes an implementation of `EasySsf::Metrics`, called under the names of the Java
@@ -991,7 +1146,11 @@ receiver = EasySsf::Receiver.new(config, metrics: CountingMetrics.new)
 | `poll_completed(transmitter, duration, success)` | `easyssf.receiver.poll`, the duration of poll requests in seconds. |
 | `pending_acks_changed(transmitter, pending_acks)` | `easyssf.receiver.poll.pending-acks`, a gauge of the acknowledgements a poller owes. |
 
-`transmitter` is the issuer; `receiver.name_of(issuer)` gives the configured name for a label.
+`transmitter` is the issuer; `receiver.name_of(issuer)` gives the configured name for a label. For
+a SET that was rejected it is the issuer only if that is a transmitter of the receiver, and `nil`
+otherwise: the `iss` of such a SET is not verified, and whoever reaches the push endpoint could
+make up a new one with every request. A `Verifier` of your own that wraps a `JwtVerifier` should
+pass `knows_issuer?` on, or every rejected SET counts for no transmitter.
 
 `receiver.health` reports what the receiver knows without calling a transmitter:
 
@@ -1074,9 +1233,36 @@ rejected token, `transmitter.set_long_poll_hold(seconds)` a transmitter that hol
 several transmitters (give each its own `host:`), and its block intercepts requests to answer or
 fail them. `EasySsf::Testing.generate_key(1024, "weak")` makes keys a receiver has to reject,
 `sign` and `sign_with` sign claims with any key and algorithm, `unsigned` makes an `alg: none`
-token. `EasySsf::Testing::ManualClock` is a `clock:` that a test moves by hand
+token. `transmitter.publish_jwks` publishes keys of any type, for a transmitter that does not sign
+with RSA, and `transmitter.push_authorization_header(stream_id)` returns the `Authorization`
+header the receiver set for a stream, which the stream configurations the transmitter returns do
+not contain. `EasySsf::Testing::ManualClock` is a `clock:` that a test moves by hand
 (`Receiver.new(config, clock: clock)`). `transmitter.rack` is the transmitter as a Rack
 application, for a test that wants a real port.
+
+The client authenticates with `CLIENT_SECRET` by default. For a receiver that authenticates
+without a secret, `transmitter.require_private_key_jwt(public_key)` makes the token endpoint
+verify a signed assertion (`private_key_jwt`), and
+`transmitter.require_client_assertion(issuer, subject, issuer_key)` one that a platform issued,
+such as a Kubernetes service account token, which `transmitter.sign_client_assertion` makes.
+Mutual TLS needs a handshake, which the in-process client does not have: serve the transmitter
+over TLS on a loopback port and name the certificate of the client:
+
+```ruby
+transmitter = EasySsf::Testing::TestTransmitter.new
+client_identity = EasySsf::Testing.new_tls_identity("receiver")
+transmitter.require_client_certificate(client_identity)
+server_identity = EasySsf::Testing.new_tls_identity("transmitter", transmitter.host)
+transmitter.start_tls(server_identity, client_identity) do |server|
+  receiver = EasySsf::Receiver.new(config, http_client: server.client(client_identity)) # presents the certificate
+  # ...
+end # the server is closed
+```
+
+The transmitter keeps its issuer, issues its token to that certificate only and accepts the token
+at the stream management and poll endpoints only with it (RFC 8705, sections 2 and 3).
+`transmitter.client_authentication_failures` tells why a client was refused. These are the only
+tests that open a socket.
 
 A SET of your own is built with `EasySsf.new_set` and signed with `EasySsf::Signing`
 (`require "easy_ssf/signing"`), which the test transmitter uses too (`transmitter.signer`):
@@ -1128,7 +1314,8 @@ What the Java and Python libraries have and this port does not:
 
 - **Ed25519 (`EdDSA`) keys.** RSA (`RS*`, `PS*`) and EC (`ES256`, `ES384`, `ES512`) keys are
   supported. `OKP` keys in a JWK Set are skipped, a SET signed with `EdDSA` is rejected with
-  `invalid_key`, and `EdDSA` in `set-validation.accepted-algorithms` is a configuration error.
+  `invalid_key`, and `EdDSA` in `set-validation.accepted-algorithms` is a configuration error. A
+  client assertion (`private-key-jwt`) is signed with an RSA or EC key in the other ports as well.
 - **Database stores.** The stores are in memory; the `JtiDedupStore`, `TokenRevocationStore` and
   `PollAckStore` interfaces are implemented by the application
   ([Sharing state between instances](#sharing-state-between-instances)). The `data.*` settings and
