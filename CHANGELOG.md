@@ -30,6 +30,7 @@ as an argument.**
   with the `jti` `c` give the same text, so with both as transmitters of one receiver the SET of
   one was skipped as a duplicate of the other's. `idempotency_key` itself is unchanged, as it is
   the key of the other easyssf libraries; its documentation says what it cannot tell apart.
+  A handler reads the pair as `EventContext#identity`.
 - The events of a transmitter only take effect on the sessions and access tokens of the issuers it
   is responsible for: its own, the `iss` of its SETs, and the ones the receiver is told besides.
   The signature of a SET proves who sent it, not that the sender is responsible for the subject,

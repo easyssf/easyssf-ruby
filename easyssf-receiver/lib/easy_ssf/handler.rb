@@ -12,7 +12,8 @@ module EasySsf
   # run and another instance leaves it alone meanwhile, but an instance that dies after a
   # handler's side effects and before the success is recorded hands the SET to the next instance
   # after a lease. Side effects outside the receiver's stores should be keyed by
-  # EventContext#idempotency_key.
+  # EventContext#idempotency_key or, where a receiver has transmitters whose issuers and +jti+
+  # could join to the same text, by EventContext#identity, the two as a pair.
   #
   # An exception leaves the SET unacknowledged, the transmitter delivers it again. Anything that
   # responds to +call+ (a Proc, a Method, an object) is a handler too: see EasySsf.as_handler.

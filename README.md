@@ -374,7 +374,7 @@ keyword arguments and accessors in snake_case with durations in seconds:
 | `http.retry.initial-backoff` | `250ms` | Pause before the first retry, doubling up to `max-backoff` or the `Retry-After` the transmitter sends. |
 | `http.retry.max-backoff` | `5s` | |
 | `dedup.enabled` | `true` | |
-| `dedup.capacity` | `10000` | Size of the in-memory `jti` store. The oldest entry is evicted whatever its state, so choose it well above the SETs received while a handler runs and while a transmitter may deliver a SET again: a SET that was evicted is handled again when it comes again. |
+| `dedup.capacity` | `10000` | Size of the in-memory `jti` store. The oldest entry is evicted whatever its state, once `capacity` other SETs were added after it, so choose it well above the SETs received while a handler runs and while a transmitter may deliver a SET again: a SET that was evicted is handled again when it comes again. |
 | `dedup.lease` | `1m` | How long a SET counts as being handled by the instance that claimed it without renewing the claim, which it does every third of this time while its handlers run. |
 | `dedup.retention` | `168h` | How long a durable store remembers a processed SET. Validated, but not used by the in-memory store, which is bounded by `capacity`. |
 | `revocation.enabled` | `true` | Record revocations and reject tokens of revoked sessions and users. |
@@ -428,8 +428,8 @@ again and every handler runs again. Key side effects outside the receiver's stor
 `context.idempotency_key`, the issuer and `jti` of the SET joined with `::` as in the other
 easyssf libraries. The joined text is not a pair (the issuer `https://idp.example/a` with the
 `jti` `b::c` reads like `https://idp.example/a::b` with `c`); where a receiver could have two such
-transmitters, key by `context.event_token.identity`, the pair, or by issuer and `jti` in two
-columns.
+transmitters, key by `context.identity`, the pair (`[issuer, jti]`, frozen), or by issuer and `jti`
+in two columns.
 
 A verified SET cannot be changed: the token, its claims and the payloads `context.event` returns
 are frozen at any depth, so one handler cannot change what the next one sees. A handler that

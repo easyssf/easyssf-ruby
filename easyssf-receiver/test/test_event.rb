@@ -63,6 +63,8 @@ class EventTest < Minitest::Test
     assert_equal "1", ctx.event_token.jti
     assert_same EasySsf::DeliveryMethod::POLL, ctx.delivery_method
     assert_equal "https://t.example::1", ctx.idempotency_key
+    assert_equal ["https://t.example", "1"], ctx.identity
+    assert_same ctx.event_token.identity, ctx.identity
     assert_predicate ctx, :frozen?
     # Ruby only: the delivery is accepted by name as well
     assert_same EasySsf::DeliveryMethod::PUSH, context(set_with({ SESSION_REVOKED => {} }), :push).delivery_method

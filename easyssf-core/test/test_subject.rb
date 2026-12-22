@@ -304,6 +304,23 @@ class SubjectTest < Minitest::Test
     assert_equal ["https://e.example/type"], token.events.keys
   end
 
+  # What is given beside the claims is kept as given: 1.0 is not the 1 of the claims, though
+  # 1 == 1.0, so the member of the claims does not stand in for it.
+  def test_events_given_beside_the_claims_keep_the_type_of_their_numbers
+    claims = { "jti" => "1", "iss" => "https://t.example", "iat" => 1,
+               "events" => { "e" => { "n" => 1, "list" => [2] } }, "sub_id" => { "n" => 3 } }
+    token = EasySsf::EventToken.new(
+      jti: "1", iss: "https://t.example", iat: 1, claims: claims,
+      events: { "e" => { "n" => 1.0, "list" => [2.0] } }, subject_id: { "n" => 3.0 }
+    )
+
+    assert_instance_of Float, token.events["e"]["n"]
+    assert_instance_of Float, token.events["e"]["list"].first
+    assert_instance_of Float, token.subject_id["n"]
+    assert_instance_of Integer, token.claims["events"]["e"]["n"]
+    assert_predicate token.events["e"]["list"], :frozen?
+  end
+
   # The joined text of the other ports is not a pair; the pair is.
   def test_identity_tells_sets_apart_that_share_an_idempotency_key
     one = EasySsf::EventToken.from_claims(

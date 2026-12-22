@@ -100,10 +100,11 @@ module EasySsf
     private
 
     # The member of the claims if it is the value given, so that it is not copied twice; its own
-    # frozen copy otherwise.
+    # frozen copy otherwise. Compared with +eql?+, which tells 1 from 1.0 at any depth where +==+
+    # does not: a value that differs in the type of a number only is kept as it was given.
     def part_of_claims(name, value)
       member = @claims.is_a?(Hash) ? @claims[name] : nil
-      member == value ? member : Internal.frozen_copy(value)
+      member.eql?(value) ? member : Internal.frozen_copy(value)
     end
   end
 end

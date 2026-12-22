@@ -40,9 +40,18 @@ module EasySsf
     end
 
     # The key for making the side effects of a handler idempotent, the issuer and +jti+ of the
-    # SET: a SET is handled at least once, not exactly once (see Handler).
+    # SET joined to one String as in the other easyssf libraries: a SET is handled at least once,
+    # not exactly once (see Handler). Two SETs of different issuers can share it, see
+    # EventToken#idempotency_key; #identity is the key that no two SETs share.
     def idempotency_key
       @event_token.idempotency_key
+    end
+
+    # The issuer and the +jti+ of the SET as a pair, EventToken#identity: what tells the SET from
+    # every other one, where the joined text of #idempotency_key does not. A frozen Array of two
+    # Strings, fit as a Hash key, or for the two columns of a key in a database.
+    def identity
+      @event_token.identity
     end
 
     # The event type URIs contained in the SET, in the order received.

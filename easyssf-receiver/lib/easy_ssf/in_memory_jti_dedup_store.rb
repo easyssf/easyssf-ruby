@@ -11,11 +11,11 @@ module EasySsf
   # The capacity bounds the memory, and with it what the store can promise: the oldest entry is
   # evicted whatever its state, as in the other easyssf libraries. A SET that is evicted and
   # delivered again is handled again, and one whose handlers still run when its claim is evicted
-  # may be handled by two threads at once, if it is delivered again meanwhile. That takes more
-  # than +capacity+ other SETs within the time a handler runs: choose a capacity (10000 with
-  # <tt>dedup.capacity</tt>) well above the SETs received in that time and in the time a
-  # transmitter may deliver a SET again, and keep the handlers idempotent, as they have to be in
-  # any case.
+  # may be handled by two threads at once, if it is delivered again meanwhile. An entry is
+  # evicted once +capacity+ other SETs were added after it, one with a capacity of 1: choose a
+  # capacity (10000 with <tt>dedup.capacity</tt>) well above the SETs received in the time a
+  # handler runs and in the time a transmitter may deliver a SET again, and keep the handlers
+  # idempotent, as they have to be in any case.
   #
   # Safe for concurrent use: a Mutex guards the entries, every method is atomic.
   class InMemoryJtiDedupStore
