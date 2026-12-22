@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require "test_helper"
+require "json"
 require "easy_ssf"
 
 # nil where Python has "" for an absent string, throughout.
@@ -263,5 +264,56 @@ class SubjectTest < Minitest::Test
     assert_nil Claims.event_timestamp(nil)
     assert_nil Claims.event_timestamp(true)
     assert_nil Claims.event_timestamp(Float::NAN)
+  end
+
+  # Ruby only: frozen is not deeply frozen, and JSON.parse returns Strings a handler could change.
+  def test_token_cannot_be_changed_at_any_depth
+    claims = JSON.parse(<<~JSON)
+      {"jti": "1", "iss": "https://t.example", "iat": 1, "aud": ["a", "b"], "txn": "t-1",
+       "sub_id": {"format": "opaque", "id": "s1"},
+       "events": {"https://e.example/type": {"reasons": ["one", {"deep": "two"}]}}}
+    JSON
+    token = EasySsf::EventToken.from_claims(claims)
+
+    [
+      -> { token.jti.upcase! }, -> { token.issuer << "/x" }, -> { token.txn.clear },
+      -> { token.audience << "c" }, -> { token.audience.first.upcase! },
+      -> { token.subject_id["id"] = "s2" }, -> { token.subject_id["id"].upcase! },
+      -> { token.events.clear }, -> { token.events["https://e.example/type"]["reasons"] << "three" },
+      -> { token.events["https://e.example/type"]["reasons"][1]["deep"].upcase! },
+      -> { token.claims["jti"] = "2" }, -> { token.claims["events"].keys.first << "x" },
+      -> { token.idempotency_key << "x" }, -> { token.identity << "x" }
+    ].each_with_index do |change, index|
+      assert_raises(FrozenError, "change #{index}") { change.call }
+    end
+    assert_equal "https://t.example::1", token.idempotency_key
+    assert_equal ["https://t.example", "1"], token.identity
+    assert_same token.claims["events"], token.events, "the members are those of the claims, not copied twice"
+    assert_same token.claims["sub_id"], token.subject_id
+    # what is frozen already is not copied
+    frozen = EasySsf::Internal.frozen_copy(claims)
+
+    assert_same frozen, EasySsf::Internal.frozen_copy(frozen)
+    assert_same frozen, EasySsf::EventToken.from_claims(frozen).claims
+    # the claims the token was built from are the caller's: left as they were, and no longer shared
+    refute_predicate claims, :frozen?
+    claims["jti"].upcase!
+    claims["events"].clear
+
+    assert_equal "1", token.jti
+    assert_equal ["https://e.example/type"], token.events.keys
+  end
+
+  # The joined text of the other ports is not a pair; the pair is.
+  def test_identity_tells_sets_apart_that_share_an_idempotency_key
+    one = EasySsf::EventToken.from_claims(
+      { "jti" => "b::c", "iss" => "https://t.example/a", "iat" => 1, "events" => { "e" => {} } }
+    )
+    other = EasySsf::EventToken.from_claims(
+      { "jti" => "c", "iss" => "https://t.example/a::b", "iat" => 1, "events" => { "e" => {} } }
+    )
+
+    assert_equal one.idempotency_key, other.idempotency_key
+    refute_equal one.identity, other.identity
   end
 end

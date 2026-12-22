@@ -5,6 +5,18 @@ module EasySsf
   # Its content is lost on restart and not shared between instances, so the in-progress state
   # only matters when the same SET arrives twice while a handler of this instance still runs.
   #
+  # The entries are keyed by the issuer and the +jti+ as a pair (EventToken#identity), not by
+  # their joined text, so that no two SETs of different transmitters share an entry.
+  #
+  # The capacity bounds the memory, and with it what the store can promise: the oldest entry is
+  # evicted whatever its state, as in the other easyssf libraries. A SET that is evicted and
+  # delivered again is handled again, and one whose handlers still run when its claim is evicted
+  # may be handled by two threads at once, if it is delivered again meanwhile. That takes more
+  # than +capacity+ other SETs within the time a handler runs: choose a capacity (10000 with
+  # <tt>dedup.capacity</tt>) well above the SETs received in that time and in the time a
+  # transmitter may deliver a SET again, and keep the handlers idempotent, as they have to be in
+  # any case.
+  #
   # Safe for concurrent use: a Mutex guards the entries, every method is atomic.
   class InMemoryJtiDedupStore
     include JtiDedupStore
@@ -38,7 +50,7 @@ module EasySsf
     # Grants the claim unless the SET was processed or is in progress within the lease; an
     # abandoned claim is taken over, with a token of its own.
     def claim(token)
-      key = token.idempotency_key
+      key = token.identity
       @lock.synchronize do
         existing = @entries[key]
         next grant(key) if existing.nil?
@@ -53,7 +65,7 @@ module EasySsf
     # Records the success of the claim unless it was taken over; an evicted claim is recorded
     # anyway.
     def processed(token, claim)
-      key = token.idempotency_key
+      key = token.identity
       @lock.synchronize do
         existing = @entries[key]
         # the claim may have been evicted meanwhile: record the success anyway
@@ -66,7 +78,7 @@ module EasySsf
 
     # Forgets the SET if the claim still holds it.
     def forget(token, claim)
-      key = token.idempotency_key
+      key = token.identity
       @lock.synchronize do
         existing = @entries[key]
         @entries.delete(key) if !existing.nil? && existing.holds?(claim)
@@ -76,7 +88,7 @@ module EasySsf
 
     # Starts the age of the claim over, keeping its token; +nil+ if it was taken over.
     def renew(token, claim)
-      key = token.idempotency_key
+      key = token.identity
       @lock.synchronize do
         existing = @entries[key]
         next nil if !existing.nil? && !existing.holds?(claim)

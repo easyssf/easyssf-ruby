@@ -545,4 +545,23 @@ class ProcessorTest < Minitest::Test
     assert_equal [transmitter.issuer, idp], recorder.contexts[0].subject_issuers
     assert_same POLL, recorder.contexts[0].delivery_method
   end
+
+  # Ruby only: a verified SET cannot be changed, so a handler neither changes what the next
+  # handler sees nor the jti the success is recorded under.
+  def test_handler_cannot_change_the_set_the_next_handler_and_the_dedup_store_see
+    transmitter = TestTransmitter.new
+    recorder = Recorder.new
+    changing = lambda do |context|
+      context.event_token.jti.upcase!
+      context.event(EventTypes::CAEP_SESSION_REVOKED)["reason"] = "changed"
+    end
+    store = InMemoryJtiDedupStore.new(10)
+    p = Processor.new(verifier(transmitter), dedup_store: store, options: quiet).add_handler(changing, recorder)
+    encoded_set = transmitter.set("CaepSessionRevoked", alice(transmitter))
+    failed = assert_raises(HandlingError) { p.process(encoded_set, PUSH) }
+
+    assert_kind_of FrozenError, failed.cause
+    assert_equal token_of(encoded_set).jti, recorder.contexts[0].event_token.jti, "the next handler sees the SET"
+    assert_equal 0, store.size, "the claim was forgotten under the jti it was made with"
+  end
 end

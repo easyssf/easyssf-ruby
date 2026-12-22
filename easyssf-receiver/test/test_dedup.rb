@@ -164,4 +164,22 @@ class DedupTest < Minitest::Test
     refute_predicate EasySsf::JtiClaim.new(state: EasySsf::JtiClaimState::IN_PROGRESS), :granted?
     assert_nil EasySsf::NoopMetrics.new.set_received(nil, EasySsf::DeliveryMethod::PUSH, EasySsf::SetOutcome::HANDLED)
   end
+
+  # Ruby only, not in the other suites: the entries are keyed by the issuer and the jti as a
+  # pair, where the joined text of EventToken#idempotency_key is the same for both SETs.
+  def test_sets_of_two_issuers_that_share_an_idempotency_key_are_told_apart
+    of = lambda do |issuer, jti|
+      EasySsf::EventToken.from_claims({ "jti" => jti, "iss" => issuer, "iat" => 1, "events" => { "e" => {} } })
+    end
+    one = of.call("https://t.example/a", "b::c")
+    other = of.call("https://t.example/a::b", "c")
+
+    assert_equal one.idempotency_key, other.idempotency_key
+    store = EasySsf::InMemoryJtiDedupStore.new(10)
+
+    assert store.processed(one, store.claim(one))
+    assert_same EasySsf::JtiClaimState::GRANTED, claim_state(store, other), "skipped as the SET of another issuer"
+    assert_same EasySsf::JtiClaimState::PROCESSED, claim_state(store, one)
+    assert_equal 2, store.size
+  end
 end

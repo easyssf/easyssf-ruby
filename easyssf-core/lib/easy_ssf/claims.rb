@@ -107,6 +107,32 @@ module EasySsf
       JSON.generate(sort_members(value))
     end
 
+    # A copy of a JSON value that nothing can change: Hashes, Arrays and Strings are copied and
+    # frozen at any depth, the value given stays as it is. What is frozen already is not copied.
+    def frozen_copy(value)
+      case value
+      when Hash
+        return value if deeply_frozen?(value)
+
+        value.to_h { |name, member| [frozen_copy(name), frozen_copy(member)] }.freeze
+      when Array
+        return value if deeply_frozen?(value)
+
+        value.map { |element| frozen_copy(element) }.freeze
+      when String then value.frozen? ? value : value.dup.freeze
+      else value
+      end
+    end
+
+    # Whether nothing can change the JSON value, at any depth.
+    def deeply_frozen?(value)
+      case value
+      when Hash then value.frozen? && value.all? { |name, member| name.frozen? && deeply_frozen?(member) }
+      when Array then value.frozen? && value.all? { |element| deeply_frozen?(element) }
+      else value.frozen?
+      end
+    end
+
     # A JSON value with the members of its objects sorted by name, at any depth.
     def sort_members(value)
       case value

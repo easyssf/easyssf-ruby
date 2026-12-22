@@ -15,6 +15,21 @@ as an argument.**
 
 ### Security
 
+- A verified SET cannot be changed any more, at any depth. `EventToken` was frozen, but the
+  Strings, Hashes and Arrays of its claims were not, so a handler could change what the handlers
+  after it saw, and with `token.jti.upcase!` the `jti` under which the success of the SET was
+  recorded and acknowledged, which left the claim of the SET in progress. An `EventToken` now
+  copies its claims and freezes the copy with everything in it; such a change raises a
+  `FrozenError`, which fails the handler. **Changed behaviour:** `EventToken#claims`, `#events`,
+  `#subject_id` and the payloads of `EventContext#event` are frozen; a handler that changed a
+  payload in place has to copy it first (`payload.dup`). The claims a token is built from are no
+  longer shared with it.
+- `InMemoryJtiDedupStore` keys its entries by the issuer and the `jti` as a pair
+  (`EventToken#identity`, new) instead of their joined text, `EventToken#idempotency_key`: the
+  issuer `https://idp.example/a` with the `jti` `b::c` and the issuer `https://idp.example/a::b`
+  with the `jti` `c` give the same text, so with both as transmitters of one receiver the SET of
+  one was skipped as a duplicate of the other's. `idempotency_key` itself is unchanged, as it is
+  the key of the other easyssf libraries; its documentation says what it cannot tell apart.
 - The events of a transmitter only take effect on the sessions and access tokens of the issuers it
   is responsible for: its own, the `iss` of its SETs, and the ones the receiver is told besides.
   The signature of a SET proves who sent it, not that the sender is responsible for the subject,

@@ -239,7 +239,12 @@ bundle exec rake build                        # the gems into pkg/
   `Receiver#push_endpoints` maps the paths `push.endpoints` asks for to them; `EasySsf::Rack`
   serves that mapping and nothing else decides which endpoints exist.
 - **Handlers are idempotent** and a SET that any handler fails on is delivered again.
-- Value objects are frozen where nothing mutates them.
+- Value objects are frozen where nothing mutates them. `freeze` is shallow: what a handler gets
+  is frozen at any depth, so an `EventToken` copies its claims and freezes every Hash, Array and
+  String in the copy (`Internal.frozen_copy`), and a handler cannot change what the next handler
+  or the dedup store sees. In memory a SET is keyed by `EventToken#identity`, the pair of issuer
+  and `jti`; `idempotency_key` is their joined text as the other ports have it, which two pairs
+  can share.
 
 ## Documentation that changes with the code
 

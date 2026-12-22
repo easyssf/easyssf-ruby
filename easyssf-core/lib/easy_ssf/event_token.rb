@@ -1,7 +1,11 @@
 # frozen_string_literal: true
 
 module EasySsf
-  # A verified Security Event Token (SET, RFC 8417) with the SSF profile claims. Immutable.
+  # A verified Security Event Token (SET, RFC 8417) with the SSF profile claims. Immutable, at
+  # any depth: the claims are copied when the token is built and the copy is frozen with every
+  # Hash, Array and String in it, so that a handler cannot change what the next handler, the
+  # de-duplication or the acknowledgement of the SET sees (<tt>token.jti.upcase!</tt> raises a
+  # FrozenError). The claims the token was built from stay as they were.
   class EventToken
     # The +jti+ claim, the identifier of the SET, unique per issuer.
     attr_reader :jti
@@ -18,8 +22,13 @@ module EasySsf
     # The +txn+ claim, the transaction identifier that groups SETs (RFC 8417, section 2.2), +nil+
     # if absent.
     attr_reader :txn
-    # All claims of the SET as received. Do not modify them.
+    # All claims of the SET as received; a frozen copy.
     attr_reader :claims
+    # The issuer and the +jti+ as a pair, <tt>[issuer, jti]</tt> (a frozen Array): what
+    # #idempotency_key joins, for a store that keys its entries in memory. Two SETs have the same
+    # pair only if they have the same issuer and the same +jti+, which the joined text cannot
+    # promise, see #idempotency_key.
+    attr_reader :identity
 
     # Builds a token from decoded claims.
     #
@@ -50,14 +59,17 @@ module EasySsf
     end
 
     def initialize(jti:, iss:, iat:, events:, claims:, aud: [], subject_id: nil, txn: nil)
-      @jti = jti
-      @issuer = iss
+      @jti = Internal.frozen_copy(jti)
+      @issuer = Internal.frozen_copy(iss)
       @issued_at_seconds = iat
-      @audience = aud
-      @events = events
-      @subject_id = subject_id
-      @txn = txn
-      @claims = claims
+      # the members that are part of the claims are taken from their frozen copy, not copied again
+      @claims = Internal.frozen_copy(claims)
+      @audience = Internal.frozen_copy(aud)
+      @events = part_of_claims("events", events)
+      @subject_id = part_of_claims("sub_id", subject_id)
+      @txn = Internal.frozen_copy(txn)
+      @identity = [@issuer, @jti].freeze
+      @idempotency_key = "#{@issuer}::#{@jti}".freeze
       freeze
     end
 
@@ -72,12 +84,26 @@ module EasySsf
     # A handler that has side effects outside the receiver's stores uses it to make them
     # idempotent, because a SET may be handled more than once: after a handler failed, or on
     # another instance after the one that handled it died before recording the success.
-    def idempotency_key
-      "#{@issuer}::#{@jti}"
-    end
+    #
+    # The text is the issuer and the +jti+ joined with <tt>::</tt>, as in the other easyssf
+    # libraries, so that a key written by one of them is found by another. It is not a pair: the
+    # issuer <tt>https://idp.example/a</tt> with the +jti+ <tt>b::c</tt> gives the same text as the
+    # issuer <tt>https://idp.example/a::b</tt> with the +jti+ <tt>c</tt>. Both issuers would have
+    # to be transmitters of the receiver for that to matter; where it may, key by #identity or by
+    # #issuer and #jti in two columns.
+    attr_reader :idempotency_key
 
     def inspect
       "#<#{self.class.name} iss=#{@issuer.inspect} jti=#{@jti.inspect} events=#{@events.keys.inspect}>"
+    end
+
+    private
+
+    # The member of the claims if it is the value given, so that it is not copied twice; its own
+    # frozen copy otherwise.
+    def part_of_claims(name, value)
+      member = @claims.is_a?(Hash) ? @claims[name] : nil
+      member == value ? member : Internal.frozen_copy(value)
     end
   end
 end
