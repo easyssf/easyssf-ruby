@@ -6,6 +6,8 @@ source "https://rubygems.org"
 gem "easyssf-core", path: "easyssf-core"
 gem "easyssf-receiver", path: "easyssf-receiver"
 gem "easyssf-test", path: "easyssf-test"
+# a proof of concept that is built and tested with the project and not published
+gem "easyssf-transmitter", path: "easyssf-transmitter"
 
 group :development do
   gem "minitest", ">= 5.25"

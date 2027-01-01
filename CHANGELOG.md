@@ -217,6 +217,17 @@ as an argument.**
 
 ### Added
 
+- **A minimal transmitter, not published.** The gem [`easyssf-transmitter`](easyssf-transmitter)
+  (`require "easy_ssf/transmitting"`, module `EasySsf::Transmitting`) is a proof of concept, as in
+  the Java and Python repositories: transmitter metadata with CORS for the public documents,
+  stream management read with the strict parser of the core, verification, receivers
+  authenticated by a fixed bearer token or a JWT access token (RFC 9068) with read or manage
+  access, and poll and push delivery of signed SETs through an outbox, everything in memory. A
+  SET queued for a stream before it was disabled is not delivered after it is enabled again, a SET
+  published in a transaction is pushed after its commit, and the transmitter calls out to `https`
+  only. It exists to use the types of `easyssf-core` from the producing side before 1.0 and to
+  test the receiver against something real. It is built and tested with the project and not
+  pushed to rubygems.org; nothing published changes.
 - **Policies on top of verification.** `SetPolicy` is what a receiver demands of a SET beyond
   what makes it a valid SET of its transmitter: `JwtVerifier#add_policy`, `#policies` and
   `#remove_policy`, `VerifierOptions#policies`, `EasySsf.with_policies` (a `PolicyVerifier`)

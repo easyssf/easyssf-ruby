@@ -1555,9 +1555,12 @@ What the Java and Python libraries have and this port does not:
 
 ## Not included
 
-- A transmitter: this is a receiver library. `EasySsf.new_set` and `EasySsf::Signing` make and
-  sign SETs for tests and small senders; the stream management and delivery of a transmitter are
-  not here.
+- A transmitter that is published: this is a receiver library. `EasySsf.new_set` and
+  `EasySsf::Signing` make and sign SETs for tests and small senders.
+  [`easyssf-transmitter`](easyssf-transmitter) is a minimal transmitter in memory, a proof of
+  concept that is built and tested with the project and **not published**: it exists to use the
+  types of `easyssf-core` from the producing side and to test the receiver against something
+  real, and its API may change in any release.
 - An OpenTelemetry or Prometheus implementation of `Metrics`; it is a small interface, implement
   it over your meter.
 

@@ -3,7 +3,11 @@
 require "bundler/setup"
 require "rake/testtask"
 
-GEMS = %w[easyssf-core easyssf-receiver easyssf-test].freeze
+# the gems that are published
+PUBLISHED = %w[easyssf-core easyssf-receiver easyssf-test].freeze
+# and the ones that are built and tested with the project only: the transmitter is a proof of
+# concept
+GEMS = (PUBLISHED + %w[easyssf-transmitter]).freeze
 
 # rake test runs every gem's tests in one process; rake test:easyssf-core those of one gem.
 Rake::TestTask.new(:test) do |t|
@@ -22,10 +26,10 @@ namespace :test do
   end
 end
 
-desc "Build every gem into pkg/"
+desc "Build the gems that are published into pkg/"
 task :build do
   mkdir_p "pkg"
-  GEMS.each do |gem|
+  PUBLISHED.each do |gem|
     Dir.chdir(gem) { sh "gem build #{gem}.gemspec --output ../pkg/#{gem}-#{File.read("../VERSION").strip}.gem" }
   end
 end

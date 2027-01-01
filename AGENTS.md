@@ -33,13 +33,22 @@ module. Gems, in dependency order:
 | `easyssf-receiver` | `easy_ssf/receiver` | The receiver: verification with policies (`SetPolicy`, `MaxAgePolicy`), de-duplication, push and poll, stream management, typed handlers, event actions, revocation, session termination, metrics, `ReceiverConfig`, `Transmitter`, `Receiver`; client authentication at the token endpoint without a secret (`ClientAssertionProvider`, `ClientAssertionSigner`, the `with_...` factories of `ClientCredentialsTokenProvider`; Python's `clientauth`); `easy_ssf/rack` mounts the push endpoints and the revocation middleware on any Rack framework | Python `easyssf-receiver` (`asgi` and `wsgi` become `rack`) | core, jwt, faraday |
 | `easyssf-test` | `easy_ssf/testing` | `EasySsf::Testing::TestTransmitter`: signs SETs, serves metadata and JWK Set, issues tokens (to a client with a secret, `private_key_jwt`, a client assertion or a certificate), emulates stream management and the poll endpoint, in-process through a Faraday adapter, over TLS on a loopback port for mutual TLS (`start_tls`, `new_tls_identity`); `eventually`, `during`, `ManualClock`, signing helpers | Python `easyssf-test` | core, jwt, faraday |
 
+`easyssf-transmitter` (`easy_ssf/transmitting`, module `EasySsf::Transmitting`) is a fourth gem
+that is **not published**: a minimal transmitter in memory, a proof of concept as in the Java and
+Python repositories. It depends on core, jwt and faraday, and neither core nor receiver depends on
+it; its tests use `easyssf-test` and, for the end-to-end tests, `easyssf-receiver`.
+`rake test` runs its tests with the others, `rake build` leaves it out. The module is not
+`EasySsf::Transmitter`, which is the receiver's class for a transmitter it listens to. Port from
+`../easyssf-python/easyssf-transmitter`, only what its README here lists; the rest (registrations,
+mapping, the legacy profile, DPoP, metrics, SQL stores) is not ported.
+
 `examples/` holds three applications on Sinatra and Puma, each with a Gemfile of its own that
 takes the gems from their directories, and `examples/keycloak`, the compose setup with the
 `ssf-demo` realm shared with the other repositories: `example-resource-server` (port of the Python
 example), `example-oidc-client` and `example-scim-provisioning` (ports of the Go and Java ones).
 Their tests run in-process against `TestTransmitter` (`cd examples/<name> && bundle exec rake test`).
 
-Not ported yet: a Rails integration (a railtie; `easy_ssf/rack` covers what
+Not ported yet: most of the transmitter, see above; a Rails integration (a railtie; `easy_ssf/rack` covers what
 `easyssf-receiver-fastapi` does), the SQL stores, the conformance harness, Ed25519 keys.
 
 ## Build and test
