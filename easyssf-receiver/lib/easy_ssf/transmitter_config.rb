@@ -79,7 +79,10 @@ module EasySsf
 
     # Checks the settings of the transmitter named +name+. Returns what is wrong, one String per
     # failure, each prefixed with the key of the setting; empty if the settings are usable. Pure.
-    def validate(name = DEFAULT_TRANSMITTER_NAME)
+    #
+    # +event_aliases+ and +event_families+ are the ones the receiver is configured with, which
+    # are not registered yet when the configuration is validated.
+    def validate(name = DEFAULT_TRANSMITTER_NAME, event_aliases = nil, event_families = nil)
       prefix = Internal.config_prefix(name)
       if Claims.blank?(transmitter_issuer)
         return ["#{prefix}transmitter-issuer: The issuer of the SSF transmitter must be configured"]
@@ -99,6 +102,7 @@ module EasySsf
       if subject_compatibility.nil?
         failures << "#{prefix}set-validation.subject-compatibility: must be strict or legacy"
       end
+      validate_event_names(prefix, failures, event_aliases || {}, event_families || {})
       if Claims.blank?(expected_audience) && !registers_stream? && !set_validation.allow_any_audience
         failures <<
           "#{prefix}expected-audience: The audience of the SETs must be known: set #{prefix}expected-audience, " \
@@ -119,6 +123,34 @@ module EasySsf
     end
 
     private
+
+    # The names of events in the settings must name something: a limit or a request for nothing
+    # would go unnoticed.
+    def validate_event_names(prefix, failures, event_aliases, event_families)
+      if set_validation.max_age.negative?
+        failures << "#{prefix}set-validation.max-age: must not be negative, 0 for any age"
+      end
+      set_validation.event_max_age.each do |name, max_age|
+        key = "#{prefix}set-validation.event-max-age.#{name}: "
+        failures << "#{key}must be positive" unless max_age.positive?
+        next if Internal.names_events?(name, event_aliases, event_families)
+
+        # a limit for nothing, without anybody noticing
+        failures << "#{key}is no event type: not the URI of one, no alias, no family (caep, risc, scim, ssf or a " \
+                    "registered one) and not what URIs start with, which ends in / or :"
+      end
+      stream.events_requested.each do |requested|
+        if !Internal.names_events_requested?(requested, event_aliases, event_families)
+          # a misspelled alias would be asked of the transmitter as an event type that is no URI
+          # (RFC 8417, section 2.2)
+          failures << "#{prefix}stream.events-requested: #{requested.inspect} is no event type: neither the URI " \
+                      "of one, nor an alias, nor a family"
+        elsif !Internal.event_types?(requested, event_aliases, event_families)
+          failures << "#{prefix}stream.events-requested: the event family #{requested} has no event types that " \
+                      "are known by name, name them with the family (event-families.<name>.event-types)"
+        end
+      end
+    end
 
     # The endpoints of the transmitter must pass the UriPolicy.
     def validate_endpoints(prefix, failures)
@@ -148,7 +180,7 @@ module EasySsf
       ].each do |key, value|
         next if Internal.empty?(value) || Internal.absolute_uri?(value)
 
-        failures << "#{prefix}#{key}: must be an absolute URI with a host: #{value}"
+        failures << "#{prefix}#{key}: must be an absolute URI with a host: #{Uris.for_message(value)}"
       end
       return unless Claims.blank?(transmitter_access_token) && !Internal.empty?(oauth2.token_uri) && !method.nil?
 
@@ -240,5 +272,54 @@ module EasySsf
   # The defaults of a transmitter, the ones of the Java starter.
   def self.default_transmitter_config
     TransmitterConfig.new
+  end
+
+  # Helpers of the receiver, not API.
+  module Internal
+    # Whether a name of a configuration is the name of a family, one of the configuration
+    # included, which is not registered yet when the configuration is validated.
+    def self.names_family?(name, event_families)
+      return false unless name.is_a?(String)
+
+      folded = fold(name)
+      !EventFamily.named(name).nil? || event_families.each_key.any? { |family| fold(family.to_s) == folded }
+    end
+
+    # Whether a name is an event type by URI or by alias in any case, an alias of the
+    # configuration included.
+    def self.names_event_type?(name, event_aliases)
+      return false unless name.is_a?(String)
+      return true unless EventTypes.resolve_name(name).nil?
+
+      event_aliases.each_key.one? { |known| known.to_s.downcase == name.downcase }
+    end
+
+    # Whether what +events-requested+ names is an event type by URI or by alias in any case, or
+    # a family, those of the configuration included.
+    def self.names_events_requested?(name, event_aliases, event_families)
+      names_family?(name, event_families) || names_event_type?(name, event_aliases)
+    end
+
+    # Whether a key of +event-max-age+ names something: a family, what URIs start with, or an
+    # event type by URI or by alias in any case, an alias of the configuration included.
+    def self.names_events?(name, event_aliases, event_families)
+      names_family?(name, event_families) || name.to_s.end_with?("/", ":") || names_event_type?(name, event_aliases)
+    end
+
+    # Whether what +events-requested+ names is something to ask for: anything but a family
+    # without event types known by name, of the configuration, which is not registered yet when
+    # the configuration is validated, or registered.
+    def self.event_types?(name, event_aliases, event_families)
+      folded = fold(name)
+      configured = event_families.select { |family, _| fold(family.to_s) == folded }
+      configured.each_value do |family|
+        namespace = family.is_a?(EventFamilySettings) ? family.namespace : family
+        return true if event_aliases.each_value.any? { |uri| uri.start_with?(namespace.to_s) }
+      end
+      registered = EventFamily.named(name)
+      return !EventTypes.of_family(registered).empty? unless registered.nil?
+
+      configured.empty?
+    end
   end
 end

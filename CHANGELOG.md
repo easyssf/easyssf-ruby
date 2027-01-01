@@ -6,7 +6,14 @@ libraries.
 
 ## [Unreleased]
 
-Aligned with easyssf 0.9.0 for Java, as ported from easyssf-python 0.9.0: a receiver with several
+Aligned with what easyssf for Java ships next as 0.10.0 (its `Unreleased`), as ported from
+easyssf-python: policies on top of verification with a maximum age, families of event types,
+typed events and event actions, a stream request of its own, and no URL of a transmitter in a
+message or a log. **A `logout-user` event ends the session it names as well, and messages that
+named a URL or quoted another error have changed.** The entries of 0.10.0 come first in each
+section.
+
+Before that, aligned with easyssf 0.9.0 for Java, as ported from easyssf-python 0.9.0: a receiver with several
 transmitters, and authorization servers that take no client secret. The events of a transmitter
 only take effect on the sessions and access tokens of the issuers it is responsible for: **a
 transmitter that is not the issuer of the tokens and sessions has to be given that issuer with
@@ -15,6 +22,43 @@ as an argument.**
 
 ### Security
 
+- URLs that the other side provides are no longer named in messages and logs, and text of
+  somebody else is no longer quoted. A transmitter may put a token into the URL of its poll
+  endpoint, and that URL was written to the log and to `Poller#last_poll_error`, which a health
+  check shows.
+  - The messages about a failed poll, a failed stream management request, a response that is too
+    large, an endpoint or a redirect the `UriPolicy` refuses and the JWK Set say what failed and
+    not where: "Poll request failed with status 503", "GET at the configuration endpoint of the
+    transmitter failed with status 403: access_denied". The line about the stream that is used
+    has no delivery endpoint.
+  - A URL of the configuration, the issuer, the metadata locations derived from it and the token
+    endpoint, is still named, without query, fragment and user information
+    (`EasySsf::Uris.for_message`).
+  - An exception that is not one of easyssf, of an HTTP client, a parser, a store or a handler,
+    is named by its class where a message is kept or logged, as its message may quote the URL it
+    called (`EasySsf::Uris.reason_of`): in `TransmitterUnavailableError`, `StreamError`,
+    `PollError`, `HandlingError` and `StoreError`, and in the lines of the processor, the poller,
+    the stream registrar and the receiver. The exception stays the `cause`. An exception of
+    easyssf says it in its own words only if easyssf raised it.
+  - Of an error response of the transmitter the error code is taken if it is one of RFC 8935, RFC
+    6749 or RFC 6750 or of the transmitter of easyssf (`EasySsf.known_error_code`), and not the
+    description. `IssuerMismatchError` no longer quotes the issuer a transmitter returned; it is
+    at `error.stream`.
+  - The issuer of a transmitter, its endpoints and the push endpoint of a stream are refused with
+    user information (`https://user:password@host/`): nothing of SSF needs a password in a URL,
+    and RFC 9110, section 4.2.4 deprecates it. What a peer sent is read leniently: a push endpoint
+    with user information is one that is not named.
+- A SET that holds text that is not Unicode, an escaped surrogate without its pair such as
+  `"\uD800"` (RFC 8259, section 8.2), in its header or anywhere in its claims, is rejected as
+  `invalid_request`. The json gem refuses such a document since version 2.10; the check of the
+  verifier holds for the versions before it, which hand the text on as a String that is no valid
+  UTF-8.
+- A SET whose `jti` holds the character U+0000 is rejected as `invalid_request`. It is Unicode
+  and JSON writes it as `\u0000`, so this is a limit of the receiver like the 255 characters of a
+  `jti`, not a rule of a specification: PostgreSQL keeps it in no text column.
+- A SET with an event whose name in `events` is empty or blank is rejected as `invalid_request`
+  (RFC 8417, section 2.2: the name of an event is a URI). It was accepted before, and the event
+  without a type was handed to the handlers next to the real ones.
 - A verified SET cannot be changed any more, at any depth. `EventToken` was frozen, but the
   Strings, Hashes and Arrays of its claims were not, so a handler could change what the handlers
   after it saw, and with `token.jti.upcase!` the `jti` under which the success of the SET was
@@ -75,6 +119,39 @@ as an argument.**
 
 
 ### Changed
+
+- **What a receiver asks of a stream is a type of its own, `StreamRequest`.** Until now
+  `StreamConfiguration` was both the request of a receiver and the answer of a transmitter.
+  `StreamConfiguration.push(...)` and `poll(...)` are `StreamRequest.push(...)` and `poll(...)`
+  with the same arguments; `StreamRegistrar.for_managed_stream`, `StreamClient#create_stream` and
+  `#replace_stream` take a `StreamRequest`, and `StreamClient#update_stream(stream_id, changes)`
+  takes one as well: `StreamRequest.new(description: "...")` in place of
+  `{ "description" => "..." }`. The old forms keep working for one release with a deprecation
+  warning (`Warning[:deprecated]`, `ruby -W:deprecated`) and are removed in 0.11.0: the two of
+  `StreamClient` that take a `StreamConfiguration` send all its members as they are, and so does
+  the registrar when it creates the stream; when it updates one, it sends the delivery, the
+  events and the description. A `StreamRegistrar` for a managed stream needs a request with a
+  delivery.
+- Where an application lists event types, `stream.events-requested` and `StreamRequest`, a name
+  that is no event type is refused: not an absolute URI, no alias and not the name of an event
+  family. It was passed on as it is, so a misspelled alias was requested of the transmitter as an
+  event type that is no URI. For the same reason an alias is registered for an absolute URI only
+  (`EventTypes.register_alias`, `event-aliases`): a text with a colon that is no URI was taken.
+- **`logout-user` events end the session they name as well.** An event that logs the user out
+  (`CaepCredentialChange` by default, `session-termination.user-event-types`) and names a session
+  ends that session by itself, and then the sessions of the user if it names one: until now the
+  session stayed open where the event named no user, or where the terminator did not find the
+  user in it. A `SessionTerminator` is called twice for such an event.
+- `session-termination.session-event-types` and `user-event-types` are deprecated in favour of
+  `event-actions`, still work, and are removed in 0.11.0: a list that is set replaces the events
+  mapped to its action. An event type of both lists keeps logging the user out.
+- The client assertion of `private-key-jwt` has the claim `nbf`, the time it was issued at
+  (optional in RFC 7523, listed by Microsoft Entra ID). An authorization server that validates
+  `nbf` and whose clock is behind the receiver's by more than it tolerates refuses the assertion
+  as not yet valid, where it took it before.
+- The error messages that named a URL of the transmitter or quoted another exception say it
+  differently, see Security; code that matched them has to match classes, `status` and `cause`.
+  `ErrorCode` moved to `easyssf-core` and is the same constant.
 
 - The files follow the Zeitwerk naming convention: the directory is `easy_ssf` after the `EasySsf`
   module and every class and module has the file its name gives (`EasySsf::JwtVerifier` in
@@ -139,6 +216,86 @@ as an argument.**
   refuses with an `error_description`.
 
 ### Added
+
+- **Policies on top of verification.** `SetPolicy` is what a receiver demands of a SET beyond
+  what makes it a valid SET of its transmitter: `JwtVerifier#add_policy`, `#policies` and
+  `#remove_policy`, `VerifierOptions#policies`, `EasySsf.with_policies` (a `PolicyVerifier`)
+  around a verifier of another kind, and `Receiver.new(config, policies: [...])`. A policy
+  refuses with one of the error codes of RFC 8935, section 2.4, for which `ErrorCode` now has
+  `ACCESS_DENIED` and `AUTHENTICATION_FAILED` as well. `MaxAgePolicy` is the one for the age of a
+  SET (`iat`), by event type, by the longest namespace its URI starts with, by family, and for
+  all events; the receiver makes it of `set-validation.max-age` and
+  `set-validation.event-max-age.<event, namespace or family>`. Nothing is refused by default, and
+  a limit for a name that is no event type, family or namespace fails the start.
+  `EasySsf.apply_policies(verifier, policies)` gives the verifier a transmitter ends up with each
+  policy it does not have yet; two `MaxAgePolicy` with the same limits are equal, and no verifier
+  loses a policy.
+- **Families of event types can be registered.** `EventFamily` names the event types of a
+  specification, or of an application, by what their URIs begin with: `SSF`, `CAEP`, `RISC` and
+  `SCIM` are its constants, `EventFamily.register(name, namespace)` adds one, which is then found
+  like the others (`EventFamily.of(uri)`, `.named(name)`, `EventTypes.family_of`). That is how
+  the event types of a profile that is still a draft are named together, OpenID WISE for
+  instance. A family names its event types with `register_event_types("workload-disabled")`,
+  each of which gets the alias the built-in ones have (`WiseWorkloadDisabled`), and its name
+  stands for all of them where several are listed (`EventTypes.resolve_all`,
+  `stream.events-requested`). A name or namespace that is taken is refused, and a name is a
+  family or an alias, never both. In the configuration: `event-families.<name>`.
+- `EventTypes.resolve_name` finds the event type a configuration names: a URI, an alias, or an
+  alias in another case if only one alias is written that way, as an environment variable has
+  it. Also `EventTypes.of_family`, `deliverable`, `check_family` and `check_family_event_type`.
+- `Settings` in `easyssf-core` is what an application settles once for all of easyssf in it,
+  the families and aliases: `check` says what would be refused, `apply` registers them, and a
+  `SettingsError` names the setting and the entry. `ReceiverConfig#settings`.
+- **Typed events.** `Event` is what the events of all families have in common (`event_type`,
+  `alias_name`, `payload`, `initiator`); `Caep::Event`, `Risc::Event` and `Scim::Event` include
+  it, and there are two new ones: `StreamEvent` for the verification and the stream updated
+  event, and `GenericEvent` for event types the library has no model of, with
+  `GenericEvent.builder` and its methods for the members CAEP defines for all its events.
+  `EventContext#events` gives the events of a SET as these types, `events(Caep::Event)` those of
+  one, and `EasySsf.for_events(type, handler)` makes a handler that is called for each
+  (`TypedEventHandler`), which refuses a type the receiver makes no events of.
+  `EasySsf.events_of(token)`, `InitiatingEntity`.
+- **Event actions.** `easyssf.receiver.event-actions` maps an event type to what it does:
+  `terminate-session`, `logout-user` or `require-authentication` for the sessions of an
+  application that gave the receiver a `SessionTerminator`, and in any application `log`
+  (`LoggingEventAction`), `ignore`, or the name of an `EventAction` given with
+  `Receiver.new(config, event_actions: [...])`. `require-authentication` takes the login out of
+  a session and keeps the session where the terminator is a `SessionReauthenticator`, and ends
+  it otherwise. `EventActionHandler`, `EasySsf.resolve_action_names`, `UnknownEventTypeError`,
+  `ReceiverConfig#resolved_event_actions`; `SessionTerminationHandler` takes
+  `reauthentication_event_types:` and `logged_event_types:`.
+- `StreamRequest`, `StreamDelivery` and `StreamConfiguration.of` in `easyssf-core`, for both
+  sides of the stream management API (SSF 1.0, section 8.1.1): a receiver builds a request, a
+  transmitter reads one strictly with `StreamRequest.parse`, which names the member it refuses
+  (`StreamRequestError#member`), and completes it to a configuration. Members a transmitter
+  defines for itself are sent as they are (`properties:`, `with_property`) and compared by
+  `StreamConfiguration#satisfies?`, numbers as JSON numbers; a property that is `nil` is one
+  that is not there. `StreamConfiguration` gained `delivery`, `request`,
+  `min_verification_interval`, `inactivity_timeout`, `satisfies?` and
+  `mismatch_of_transmitter_supplied`; the `Authorization` header of a push delivery is left out
+  of `inspect`.
+- `Profile` names the version of the protocol two sides speak, `SSF_1_0` and `SSE_CAEP` for the
+  drafts before it; `DeliveryMethod#legacy_uri` and `from_uri` know the names the drafts had for
+  push and poll, so a stream configuration with a legacy name is push or poll.
+- `StreamState`, the three values of a stream status, and on `StreamStatus` `state`, `enabled?`,
+  `paused?`, `disabled?`, `from_claims` and `claims`. `status` stays text.
+- `SpecVersion` and `TransmitterMetadata#version`; `TransmitterMetadata.of` writes the metadata
+  of a transmitter, `parse` and the lenient `from_claims` read it.
+- `EventToken.parse(claims)` reads a SET from its claims and says which claim is missing.
+- `private-key-jwt` for an authorization server that finds the key of the client by its
+  certificate, Microsoft Entra ID for instance:
+  `ClientCredentialsTokenProvider.with_private_key_jwt(..., certificate:)` and
+  `oauth2.private-key-jwt.certificate` make the client assertion name the certificate in its
+  `x5t#S256` header (RFC 7515, section 4.1.8). A certificate that is not the one of the private
+  key is refused. `EasySsf.load_certificate`. Not yet tried against an Entra tenant.
+- `Unicode` in `easyssf-core` tells whether text is Unicode and makes a text storable; `Uris`
+  has `for_message`, `user_information?`, `reason_of` and `loopback?`.
+- `StorableIssuerChecker`: a `JtiDedupStore` or `PollAckStore` that responds to
+  `require_storable_issuer(issuer)` is asked about the issuer of every transmitter when the
+  receiver starts.
+- `easyssf-test`: `TestTransmitter#sign_set` and `Testing.sign` take the claims as JSON text,
+  which is signed as it is; `require_private_key_jwt` takes a certificate or a `TlsIdentity` and
+  then finds the key by the `x5t#S256` header of the assertion (`Testing.certificate_jwk`).
 
 - The receiver can authenticate at the token endpoint with a JWT signed with its private key,
   `private_key_jwt` (OpenID Connect Core 1.0, section 9; RFC 7523):
@@ -220,6 +377,27 @@ as an argument.**
   with the Keycloak setup of the other easyssf repositories.
 
 ### Fixed
+
+- A poll no longer calls a failing handler up to a hundred times in a row. While the transmitter
+  said `moreAvailable`, the poller asked for the next batch although no SET of the last one could
+  be acknowledged or reported: these come back with the next request (RFC 8936, section 2.4).
+  More is now only asked for after a request settled a SET, and a SET that could not be settled
+  is handled once per poll.
+- A polled SET whose `jti` the acknowledgement store of an application could not keep, one of
+  more than 255 characters, with U+0000 or empty, or one listed under such a key, was delivered
+  again for good: the report of its rejection could not be recorded. The poller keeps such a
+  report in memory until a request carried it, for at most 100 SETs and a `jti` of up to 8192
+  characters, under the transmitter or endpoint it belongs to, so that it is never sent to
+  another one. The description of every report has U+0000 and what is not Unicode replaced by
+  U+FFFD. Log messages show the first 64 characters of such a `jti`.
+- A poll response with an escaped surrogate that has no pair failed the whole poll, every time,
+  and with it every other SET of the transmitter: the json gem refuses such a document. The
+  poller reads it with those escapes replaced; the SET under a key that was changed that way is
+  neither handled nor reported. (The Java and Python libraries report it under its key.)
+- A poller that stops does not send its pending acknowledgements while the transmitter asked it
+  to wait with `Retry-After`; they stay pending, as after any flush that does not get through.
+- `Caep::PayloadBuilder#reason_admin` and `#reason_user` changed the Hash a `claim` before had
+  given; they copy it now.
 
 - A poll endpoint that answers with something else than a poll response no longer looks healthy.
   A `200` with `{"sets": []}`, with `{}` or without a body counted as a poll that found no SETs:

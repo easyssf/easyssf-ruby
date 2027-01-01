@@ -17,5 +17,16 @@ module EasySsf
     setting :clock_skew, :duration, 60
     # Accepts SETs the transmitter issued for other receivers as well.
     setting :allow_any_audience, :boolean, false
+    # How long ago a SET may have been issued (+iat+) whose events +event_max_age+ says nothing
+    # of, in seconds; 0, the default, for any age. RFC 8417 does not limit the age of a SET, and
+    # a transmitter delivers one again with the +iat+ it had: a limit has to be longer than the
+    # transmitter keeps trying. No clock skew is added.
+    setting :max_age, :duration, 0
+    # How old a SET with an event may be, in seconds, by event type (alias or URI), by what the
+    # URIs of some event types start with (a name that ends with <tt>/</tt> or <tt>:</tt>) or by
+    # event family (+caep+, +risc+, +scim+, +wise+, +ssf+). An event type comes before a
+    # namespace, the longest first, that before its family, and that before +max_age+; of several
+    # events in a SET the shortest age holds. A name that is none of these fails the start.
+    setting :event_max_age, :duration_map
   end
 end

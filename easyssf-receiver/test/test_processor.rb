@@ -196,8 +196,11 @@ class ProcessorTest < Minitest::Test
       processor(transmitter, kaboom).process(transmitter.set("CaepSessionRevoked", alice(transmitter)), PUSH)
     end
 
-    assert_includes handling.message, "kaboom"
+    # by its type: what a handler raises may quote what it called
+    assert_includes handling.message, "Kaboom"
+    refute_includes handling.message, "kaboom"
     assert_kind_of Kaboom, handling.cause
+    assert_equal "kaboom", handling.cause.message
   end
 
   def test_set_being_handled_elsewhere_is_left_for_a_redelivery

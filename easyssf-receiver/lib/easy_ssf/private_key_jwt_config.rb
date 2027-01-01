@@ -15,6 +15,12 @@ module EasySsf
     # The JWS algorithm of the JWT. When not set: +RS256+ for an RSA key, +ES256+, +ES384+ or
     # +ES512+ by the curve of an EC key.
     setting :algorithm, :string
+    # The certificate of the private key in PEM format, its location
+    # (<tt>file:/etc/ssf/receiver.crt</tt> or a plain path) or the PEM content itself, for an
+    # authorization server that finds the key of the client by its certificate, Microsoft Entra
+    # ID for instance: the JWT names it in its <tt>x5t#S256</tt> header. A certificate that is
+    # not the one of the private key is refused.
+    setting :certificate, :string
     # The audience (+aud+) of the JWT, for an authorization server that expects its issuer there.
     # The token endpoint when not set.
     setting :audience, :string

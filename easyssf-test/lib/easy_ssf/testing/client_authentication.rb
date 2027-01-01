@@ -22,6 +22,8 @@ module EasySsf
     class ClientAuthentication
       # Unlike the Python port, no +EdDSA+: this port has no Ed25519 keys.
       ASSERTION_ALGORITHMS = %w[RS256 RS384 RS512 PS256 PS384 PS512 ES256 ES384 ES512].freeze
+      # How far the clock of a client may be ahead, in seconds.
+      CLOCK_SKEW = 60
       private_constant :ASSERTION_ALGORITHMS
 
       # Why clients were refused, in the order of the requests.
@@ -156,7 +158,10 @@ module EasySsf
         unless ASSERTION_ALGORITHMS.include?(algorithm)
           return "The client assertion cannot be read: unexpected signature algorithm #{algorithm.inspect}"
         end
-        unless signed_with_a_key?(assertion, algorithm, header["kid"])
+        if @keys.any? { |jwk| jwk.key?("x5t#S256") } && @keys.none? { |jwk| names_certificate?(jwk, header) }
+          return "The client assertion does not name a certificate of the client in its x5t#S256 header"
+        end
+        unless signed_with_a_key?(assertion, algorithm, header)
           return "The client assertion is not signed with a key of #{once ? "the client" : issuer}"
         end
 
@@ -168,11 +173,23 @@ module EasySsf
         check_claims(claims, issuer, subject, accepted_audiences, once)
       end
 
-      def signed_with_a_key?(assertion, algorithm, key_id)
-        @keys.any? do |jwk|
-          next false if !Claims.blank?(key_id) && !Claims.blank?(jwk["kid"]) && key_id != jwk["kid"]
+      def names_certificate?(jwk, header)
+        jwk.key?("x5t#S256") && jwk["x5t#S256"] == header["x5t#S256"]
+      end
 
-          JWT::EncodedToken.new(assertion).verify_signature!(algorithm: algorithm, key: JWT::JWK.new(jwk).verify_key)
+      def signed_with_a_key?(assertion, algorithm, header)
+        key_id = header["kid"]
+        @keys.any? do |jwk|
+          if jwk.key?("x5t#S256")
+            # a certificate is found by its thumbprint alone, as Microsoft Entra ID does with the
+            # x5t#S256 header (RFC 7515, section 4.1.8)
+            next false unless names_certificate?(jwk, header)
+          elsif !Claims.blank?(key_id) && !Claims.blank?(jwk["kid"]) && key_id != jwk["kid"]
+            next false
+          end
+
+          key = JWT::JWK.new(jwk.except("x5t#S256")).verify_key
+          JWT::EncodedToken.new(assertion).verify_signature!(algorithm: algorithm, key: key)
           true
         rescue JWT::DecodeError, JWT::JWKError, OpenSSL::OpenSSLError, ArgumentError
           # a key of another type than the algorithm of the assertion, or not this key
@@ -192,6 +209,9 @@ module EasySsf
 
         expires_at = Claims.as_int(claims["exp"])
         return "The client assertion is expired" if expires_at.nil? || expires_at <= Time.now.to_i
+
+        not_before = Claims.as_int(claims["nbf"])
+        return "The client assertion is not yet valid" if !not_before.nil? && not_before > Time.now.to_i + CLOCK_SKEW
         return nil unless once
 
         jti = Claims.string_member(claims, "jti")

@@ -48,8 +48,32 @@ module EasySsf
       @issuer = issuer
       @keys = keys
       @options = options
+      # the verifier is frozen, the list of its policies is not: add_policy changes it
+      @policies = options.policies.dup
+      @policy_lock = Mutex.new
       warn_about_deprecated_algorithms
       freeze
+    end
+
+    # What is demanded of a SET once it is verified, in the order the policies are asked; a copy.
+    def policies
+      @policy_lock.synchronize { @policies.dup }
+    end
+
+    # Adds a SetPolicy: it is asked about every SET that is verified, after the ones that are
+    # there. Returns the verifier.
+    def add_policy(policy)
+      @policy_lock.synchronize { @policies << policy }
+      self
+    end
+
+    # Takes a policy out, the first that is equal to the given one; whether there was one.
+    def remove_policy(policy)
+      @policy_lock.synchronize do
+        index = @policies.index(policy)
+        @policies.delete_at(index) unless index.nil?
+        !index.nil?
+      end
     end
 
     # Implements KnowsIssuer: the issuer of this verifier.
@@ -96,7 +120,19 @@ module EasySsf
           ErrorCode::INVALID_REQUEST, "The payload of the SET is not a JSON object: #{e.message}"
         )
       end
-      validate_claims(claims)
+      # RFC 8259, section 8.2: a surrogate without its pair is not Unicode. The json gem refuses
+      # it since version 2.10 (the payload is no JSON object then, above) and hands it on before.
+      # An identifier with one can be neither stored nor sent back as it came, so the SET is
+      # refused wherever the text is, also in what the verifier does not read
+      unless Unicode.unicode?(header) && Unicode.unicode?(claims)
+        raise RejectedError.new(
+          ErrorCode::INVALID_REQUEST,
+          "The SET holds text that is not Unicode, a surrogate without its pair (RFC 8259, section 8.2)"
+        )
+      end
+      token = validate_claims(claims)
+      EasySsf.check_policies(token, policies)
+      token
     end
 
     def inspect
@@ -265,14 +301,25 @@ module EasySsf
           ErrorCode::INVALID_REQUEST, "The jti claim of the SET is longer than #{MAX_JTI_LENGTH} characters"
         )
       end
+      if jti.include?("\u0000")
+        # Unicode, and JSON can write it (RFC 8259, section 7), but PostgreSQL does not take it
+        # in a text column: the SET could not be recorded as processed. A limit of the receiver
+        # like the length, not a rule of a specification
+        raise RejectedError.new(ErrorCode::INVALID_REQUEST, "The jti claim of the SET holds the character U+0000")
+      end
 
       issued_at = Claims.as_int(claims["iat"])
       raise RejectedError.new(ErrorCode::INVALID_REQUEST, "The SET has no iat claim") if issued_at.nil?
       if issued_at > @options.clock.call.to_i + @options.clock_skew.to_i
         raise RejectedError.new(ErrorCode::INVALID_REQUEST, "The SET was issued in the future")
       end
-      if absent?(Claims.object_member(claims, "events"))
-        raise RejectedError.new(ErrorCode::INVALID_REQUEST, "The SET has no events claim")
+
+      events = Claims.object_member(claims, "events")
+      raise RejectedError.new(ErrorCode::INVALID_REQUEST, "The SET has no events claim") if absent?(events)
+      # RFC 8417, section 2.2: the name of an event is a URI. One without a name is refused
+      # here, rather than failing in every handler and coming back forever
+      if events.each_key.any? { |event_type| Claims.blank?(event_type) }
+        raise RejectedError.new(ErrorCode::INVALID_REQUEST, "The SET has an event without an event type")
       end
       if @options.subject_compatibility == SubjectCompatibilityMode::STRICT &&
          absent?(Claims.object_member(claims, "sub_id"))

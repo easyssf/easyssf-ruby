@@ -37,12 +37,17 @@ class StreamTest < Minitest::Test
   end
 
   def push_stream(*events)
-    StreamConfiguration.push("https://app.example/ssf/push", authorization_header: "Bearer s3cr3t",
-                                                             events_requested: events, description: "test stream")
+    StreamRequest.push("https://app.example/ssf/push", authorization_header: "Bearer s3cr3t",
+                                                       events_requested: events, description: "test stream")
   end
 
   def poll_stream
-    StreamConfiguration.poll(events_requested: ["CaepSessionRevoked"])
+    StreamRequest.poll(events_requested: ["CaepSessionRevoked"])
+  end
+
+  # What a receiver asked for as a configuration, as it was one until 0.9.0.
+  def configuration(request)
+    StreamConfiguration.new(request.claims)
   end
 
   # Where the registrars of the tests log what they retry and give up on.
@@ -68,7 +73,7 @@ class StreamTest < Minitest::Test
     refute created.claims["delivery"].key?("authorization_header"), "the transmitter does not echo the header"
     assert_equal 1, client.streams.size
     assert_equal stream_id, client.stream(stream_id).stream_id
-    updated = client.update_stream(stream_id, { "description" => "changed" })
+    updated = client.update_stream(stream_id, StreamRequest.new(description: "changed"))
 
     assert_equal "changed", updated.description
     replaced = client.replace_stream(stream_id, push_stream("CaepCredentialChange"))
@@ -119,7 +124,8 @@ class StreamTest < Minitest::Test
     cause = TransmitterUnavailableError.new("no token")
     error = StreamError.new(0, cause, "GET https://t.example/streams failed")
 
-    assert_equal "GET https://t.example/streams failed: no token", error.message
+    # an exception that was never raised is one the application made: named by its type
+    assert_equal "GET https://t.example/streams failed: EasySsf::TransmitterUnavailableError", error.message
     assert_equal "GET https://t.example/streams failed", error.detail
     assert_same cause, error.cause
     assert_equal "x failed with status 409", StreamError.new(409, nil, "x failed with status 409").message
@@ -149,7 +155,9 @@ class StreamTest < Minitest::Test
       stream_client(transmitter).create_stream(push_stream("CaepSessionRevoked"))
     end
 
-    assert_includes raised.message, "https://other.example"
+    # what the transmitter returned is at the error and not in its message
+    refute_includes raised.message, "https://other.example"
+    assert_includes raised.message, "another issuer"
     assert_equal transmitter.issuer, raised.expected_issuer
     assert_equal "https://other.example", raised.stream.issuer
   end
@@ -162,7 +170,8 @@ class StreamTest < Minitest::Test
     registrar.start
     eventually(what: "the registrar gave up") { registrar.state.equal?(StreamRegistrarState::FAILED) }
 
-    assert_includes registrar.last_error, "https://other.example"
+    assert_includes registrar.last_error, "another issuer"
+    refute_includes registrar.last_error, "other.example"
     assert_empty transmitter.streams
     assert_nil stream.configuration
     assert_includes @log.string, "Not using the SSF stream"
@@ -177,7 +186,7 @@ class StreamTest < Minitest::Test
 
     assert_raises(IssuerMismatchError) { client.stream(stream_id) }
     assert_raises(IssuerMismatchError) { client.streams }
-    assert_raises(IssuerMismatchError) { client.update_stream(stream_id, { "description" => "x" }) }
+    assert_raises(IssuerMismatchError) { client.update_stream(stream_id, StreamRequest.new(description: "x")) }
     assert_raises(IssuerMismatchError) { client.replace_stream(stream_id, poll_stream) }
   end
 
@@ -193,7 +202,8 @@ class StreamTest < Minitest::Test
       eventually(what: "the registrar gave up") { registrar.state.equal?(StreamRegistrarState::FAILED) }
       registrar.stop
 
-      assert_includes registrar.last_error, "https://other.example"
+      assert_includes registrar.last_error, "another issuer"
+      refute_includes registrar.last_error, "other.example"
       assert_nil registrar.stream.stream_id
       # the stream is not this registrar's to delete
       assert_equal 1, transmitter.streams.size
@@ -497,13 +507,13 @@ class StreamTest < Minitest::Test
   end
 
   def test_stream_comparison_helpers
-    push = push_stream("CaepSessionRevoked")
+    push = configuration(push_stream("CaepSessionRevoked"))
 
-    assert EasySsf.has_desired_events?(push, push_stream(EventTypes::CAEP_SESSION_REVOKED))
-    refute EasySsf.has_desired_events?(push, push_stream("CaepSessionRevoked", "CaepCredentialChange"))
-    assert EasySsf.has_desired_delivery?(push, push_stream("CaepCredentialChange"))
-    refute EasySsf.has_desired_delivery?(push, StreamConfiguration.push("https://other.example/push"))
-    poll = poll_stream
+    assert EasySsf.has_desired_events?(push, configuration(push_stream(EventTypes::CAEP_SESSION_REVOKED)))
+    refute EasySsf.has_desired_events?(push, configuration(push_stream("CaepSessionRevoked", "CaepCredentialChange")))
+    assert EasySsf.has_desired_delivery?(push, configuration(push_stream("CaepCredentialChange")))
+    refute EasySsf.has_desired_delivery?(push, configuration(StreamRequest.push("https://other.example/push")))
+    poll = configuration(poll_stream)
 
     assert EasySsf.has_desired_delivery?(
       poll, StreamConfiguration.new({ "delivery" => { "method" => poll.delivery_method_uri, "endpoint_url" => "x" } })
@@ -518,7 +528,7 @@ class StreamTest < Minitest::Test
       },
       changes
     )
-    refute EasySsf.changes_for(poll_stream).key?("description")
+    refute EasySsf.changes_for(configuration(poll_stream)).key?("description")
   end
 
   def test_receiver_stream_holds_what_is_known
@@ -776,8 +786,10 @@ class StreamTest < Minitest::Test
 
     refute_includes message, "s3cr3t", "the Authorization header of the push endpoint is in the message"
     refute_includes message, "authorization_header"
-    assert_includes message, "invalid_stream"
-    assert_includes message, "The delivery with *** is not acceptable"
+    # neither the description, which is text of the transmitter, nor a code that is none
+    refute_includes message, "not acceptable"
+    refute_includes message, "invalid_stream"
+    assert_equal "POST at the configuration endpoint of the transmitter failed with status 400", message
     # a body that is no error document is left out
     plain = answering(transmitter, nil, 502) { "<html>Bad Gateway</html>" }
     raised = assert_raises(StreamError) { stream_client(transmitter, plain).streams }
@@ -793,10 +805,11 @@ class StreamTest < Minitest::Test
     raised = assert_raises(StreamError) { stream_client(transmitter, refusing).streams }
     message = raised.message
 
-    assert_includes message, "failed with status 403: access_denied, xxx"
-    assert message.end_with?("...")
-    assert_operator message.length, :<, 500
+    # the error code if it is one that is known, and no description
+    assert message.end_with?("failed with status 403: access_denied"), message
+    refute_includes message, "xxx"
     refute_includes message, "left out"
+    refute_includes message, transmitter.issuer
   end
 
   def test_rejected_access_token_of_a_stream_call_is_not_sent_again_when_there_is_no_other
@@ -815,9 +828,9 @@ class StreamTest < Minitest::Test
   def test_registrar_sends_a_changed_authorization_header_to_the_existing_stream
     transmitter = TestTransmitter.new
     register = lambda do |header|
-      desired = StreamConfiguration.push("https://app.example/ssf/push", authorization_header: header,
-                                                                         events_requested: ["CaepSessionRevoked"],
-                                                                         description: "test stream")
+      desired = StreamRequest.push("https://app.example/ssf/push", authorization_header: header,
+                                                                   events_requested: ["CaepSessionRevoked"],
+                                                                   description: "test stream")
       managed(transmitter, ReceiverStream.new, desired).register.stream_id
     end
     stream_id = register.call("Bearer first")
@@ -837,8 +850,8 @@ class StreamTest < Minitest::Test
 
   def test_registrar_takes_the_authorization_header_for_sent_only_when_the_transmitter_returns_it
     stream = lambda do |header|
-      StreamConfiguration.push("https://app.example/ssf/push", authorization_header: header,
-                                                               events_requested: ["CaepSessionRevoked"])
+      configuration(StreamRequest.push("https://app.example/ssf/push", authorization_header: header,
+                                                                       events_requested: ["CaepSessionRevoked"]))
     end
 
     assert EasySsf.has_desired_authorization_header?(stream.call("Bearer a"), stream.call("Bearer a"))
@@ -846,7 +859,7 @@ class StreamTest < Minitest::Test
     refute EasySsf.has_desired_authorization_header?(stream.call(nil), stream.call("Bearer b")),
            "kept to itself, or not set"
     assert EasySsf.has_desired_authorization_header?(stream.call("Bearer a"), stream.call(nil)), "no header to expect"
-    assert EasySsf.has_desired_authorization_header?(poll_stream, stream.call(nil))
+    assert EasySsf.has_desired_authorization_header?(configuration(poll_stream), stream.call(nil))
   end
 
   def test_unanswered_verification_request_is_forgotten_after_its_lifetime
@@ -903,5 +916,76 @@ class StreamTest < Minitest::Test
     raised = assert_raises(RejectedError) { verification.check(verification_event("s-1", state)) }
 
     assert_equal ErrorCode::INVALID_STATE, code(raised), "only for the lifetime of a verification request"
+  end
+
+  def test_registrar_sends_a_changed_additional_property_to_the_existing_stream
+    transmitter = TestTransmitter.new
+    priority = "https://vendor.example/priority"
+    desired = StreamRequest.push("https://app.example/ssf/push", events_requested: ["CaepSessionRevoked"])
+    register = ->(request) { managed(transmitter, ReceiverStream.new, request).register }
+    stream_id = register.call(desired.with_property(priority, "low")).stream_id
+    # the same again is the stream as it is
+    before = transmitter.requests
+
+    assert_equal stream_id, register.call(desired.with_property(priority, "low")).stream_id
+    assert_equal 3, transmitter.requests - before, "metadata, token, list"
+
+    stream = register.call(desired.with_property(priority, "high"))
+
+    assert_equal stream_id, stream.stream_id
+    assert_equal 1, transmitter.streams.length
+    assert_equal "high", transmitter.streams[0][priority]
+  end
+
+  def test_registrar_needs_a_delivery_to_manage_a_stream
+    refused = assert_raises(ArgumentError) { managed(TestTransmitter.new, ReceiverStream.new, StreamRequest.new) }
+
+    assert_includes refused.message, "delivery"
+  end
+
+  # What Kernel#warn wrote, with the deprecation warnings on.
+  def deprecations(&)
+    before = Warning[:deprecated]
+    Warning[:deprecated] = true
+    _, warnings = capture_io(&)
+    warnings
+  ensure
+    Warning[:deprecated] = before
+  end
+
+  def test_stream_configuration_is_still_taken_where_a_request_is_asked_for
+    # as until 0.9.0, deprecated: all members are sent as they are
+    transmitter = TestTransmitter.new
+    client = stream_client(transmitter)
+    asked = StreamConfiguration.new(push_stream("CaepSessionRevoked").claims.merge("x-vendor" => 1))
+    created = nil
+
+    assert_includes deprecations { created = client.create_stream(asked) }, "create_stream"
+    assert_equal 1, transmitter.streams[0]["x-vendor"]
+    updated = nil
+    warnings = deprecations { updated = client.update_stream(created.stream_id, { "description" => "changed" }) }
+
+    assert_includes warnings, "update_stream"
+    assert_equal "changed", updated.description
+    warnings = deprecations do
+      client.replace_stream(created.stream_id, configuration(push_stream("CaepCredentialChange")))
+    end
+
+    assert_includes warnings, "replace_stream"
+
+    other = TestTransmitter.new
+    registrar = nil
+
+    assert_includes deprecations { registrar = managed(other, ReceiverStream.new, asked) }, "for_managed_stream"
+    stream = nil
+
+    assert_empty deprecations { stream = registrar.register }, "the caller was told when it gave the configuration"
+    assert_equal 1, other.streams[0]["x-vendor"]
+    # and an update sends its delivery, events and description
+    changed = StreamConfiguration.new(push_stream("CaepCredentialChange").claims.merge("x-vendor" => 2))
+    deprecations { registrar = managed(other, ReceiverStream.new, changed) }
+
+    assert_equal stream.stream_id, registrar.register.stream_id
+    assert_equal [EventTypes::CAEP_CREDENTIAL_CHANGE], other.streams[0]["events_requested"]
   end
 end

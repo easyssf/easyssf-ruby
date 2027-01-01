@@ -16,7 +16,7 @@ module EasySsf
 
   # The error code of a push request whose transmitter could not be authenticated (RFC 8935,
   # section 2.4).
-  AUTHENTICATION_FAILED = "authentication_failed"
+  AUTHENTICATION_FAILED = ErrorCode::AUTHENTICATION_FAILED
 
   # Handles SETs delivered using HTTP push (RFC 8935). Frameworks call #handle with the
   # +Authorization+ header and the body and send the returned response; EasySsf::Rack::PushApp
@@ -263,7 +263,7 @@ module EasySsf
       return PushResponse.new(status: HTTP_UNAVAILABLE) unless TransmitterUnavailableError.of(error).nil?
 
       @logger.error do
-        "Processing the SET failed, asking the transmitter to deliver it again: #{error.class.name}: #{error.message}"
+        "Processing the SET failed, asking the transmitter to deliver it again: #{Uris.reason_of(error)}"
       end
       PushResponse.new(status: HTTP_INTERNAL_ERROR)
     end

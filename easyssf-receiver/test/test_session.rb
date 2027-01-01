@@ -95,13 +95,131 @@ class SessionTest < Minitest::Test
   def test_user_event_terminates_all_sessions_of_the_user
     transmitter = TestTransmitter.new
     sessions = Sessions.new
+
+    assert_equal 2, login_and_handle(transmitter, sessions, "CaepCredentialChange", Subjects.iss_sub(IDP, "alice"))
+    assert_equal 1, sessions.terminated.length
+    assert_nil sessions.terminated[0].session_id
+    assert_equal "alice", sessions.terminated[0].sub
+  end
+
+  def test_user_event_that_names_a_session_terminates_that_session_and_all_sessions_of_the_user
+    # the session by itself: a receiver that does not find the user of the event in it would
+    # otherwise leave open the one session the transmitter names
+    transmitter = TestTransmitter.new
+    sessions = Sessions.new
     terminated = login_and_handle(
       transmitter, sessions, "CaepCredentialChange",
       user_and_session(Subjects.iss_sub(IDP, "alice"), Subjects.opaque("s1"))
     )
 
-    assert_equal 2, terminated, "the session of the event is ignored, the user is widened"
-    assert_nil sessions.terminated[0].session_id
+    assert_equal 2, terminated
+    assert_equal 2, sessions.terminated.length
+    assert_equal "s1", sessions.terminated[0].session_id
+    assert_nil sessions.terminated[1].session_id
+    assert_equal "alice", sessions.terminated[1].sub
+  end
+
+  def test_user_event_that_names_a_session_and_no_user_terminates_that_session
+    # nothing says whose session it is: ending no session would leave open the one the
+    # transmitter revoked
+    transmitter = TestTransmitter.new
+    sessions = Sessions.new
+    login_and_handle(transmitter, sessions, "CaepCredentialChange",
+                     Subjects.complex_subject(session: Subjects.opaque("s1")))
+
+    assert_equal 1, sessions.terminated.length
+    assert_equal "s1", sessions.terminated[0].session_id
+    refute_predicate sessions.terminated[0], :has_user?
+  end
+
+  def test_event_type_of_both_lists_terminates_the_session_and_the_sessions_of_the_user_once_each
+    transmitter = TestTransmitter.new
+    sessions = Sessions.new
+    both = SessionTerminationHandler.new(sessions, session_event_types: ["CaepSessionRevoked"],
+                                                   user_event_types: ["CaepSessionRevoked"])
+    # the session, where nothing says whose it is
+    both.handle(context(transmitter.set_claims("CaepSessionRevoked",
+                                               Subjects.complex_subject(session: Subjects.opaque("s1")))))
+
+    assert_equal ["s1"], sessions.terminated.map(&:session_id)
+    # the session and all sessions of the user, as until 0.9.0
+    sessions.terminated = []
+    both.handle(context(transmitter.set_claims(
+                          "CaepSessionRevoked", user_and_session(Subjects.iss_sub(IDP, "alice"), Subjects.opaque("s1"))
+                        )))
+
+    assert_equal ["s1", nil], sessions.terminated.map(&:session_id)
+    assert_equal "alice", sessions.terminated[1].sub
+  end
+
+  def test_event_that_is_only_logged_ends_no_session
+    transmitter = TestTransmitter.new
+    sessions = Sessions.new
+    log = StringIO.new
+    handler = SessionTerminationHandler.new(sessions, session_event_types: [], user_event_types: [],
+                                                      logged_event_types: ["CaepSessionRevoked"],
+                                                      logger: Logger.new(log))
+    handler.handle(context(transmitter.set_claims("CaepSessionRevoked", Subjects.iss_sub(IDP, "alice"))))
+
+    assert_empty sessions.terminated
+    assert_includes log.string, "logged"
+  end
+
+  # A terminator that can take the login out of a session.
+  class Reauthenticating < Sessions
+    include EasySsf::SessionReauthenticator
+
+    attr_reader :asked
+
+    def initialize
+      super
+      @asked = []
+    end
+
+    def require_authentication(subject, _issuers)
+      @asked << subject
+      1
+    end
+  end
+
+  def reauthenticating(sessions)
+    SessionTerminationHandler.new(sessions, session_event_types: [], user_event_types: [],
+                                            reauthentication_event_types: ["CaepCredentialChange"],
+                                            logger: Logger.new(File::NULL))
+  end
+
+  def test_event_that_asks_for_a_new_login_is_not_acted_on_for_a_subject_of_another_issuer
+    transmitter = TestTransmitter.new
+    sessions = Reauthenticating.new
+    reauthenticating(sessions).handle(
+      context(transmitter.set_claims("CaepCredentialChange", Subjects.iss_sub("https://other.example", "alice")))
+    )
+
+    assert_empty sessions.asked
+    assert_empty sessions.terminated
+  end
+
+  def test_event_that_asks_for_a_new_login_ends_no_session
+    transmitter = TestTransmitter.new
+    sessions = Reauthenticating.new
+    handler = reauthenticating(sessions)
+
+    assert_equal [EasySsf::EventTypes::CAEP_CREDENTIAL_CHANGE], handler.reauthentication_event_types
+    handler.handle(context(transmitter.set_claims("CaepCredentialChange", Subjects.iss_sub(IDP, "alice"))))
+
+    assert_equal 1, sessions.asked.length
+    assert_empty sessions.terminated
+  end
+
+  def test_terminator_that_cannot_take_the_login_out_of_a_session_ends_it
+    transmitter = TestTransmitter.new
+    sessions = Sessions.new
+    reauthenticating(sessions).handle(
+      context(transmitter.set_claims("CaepCredentialChange", Subjects.iss_sub(IDP, "alice")))
+    )
+
+    # nobody stays logged in who should not
+    assert_equal 1, sessions.terminated.length
   end
 
   def test_scim_deactivate_and_delete_terminate_the_sessions_of_the_resource

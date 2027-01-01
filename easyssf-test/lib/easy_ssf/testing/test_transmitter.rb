@@ -274,8 +274,20 @@ module EasySsf
       # signed with one of the given keys, with the client id as +iss+ and +sub+, the token
       # endpoint or the issuer as +aud+, an +exp+ in the future and a +jti+ that was not used
       # before. +client_keys+ are the public keys of the client, as for #publish_jwks.
+      #
+      # A certificate (an OpenSSL::X509::Certificate), or a TlsIdentity with one, makes the token
+      # endpoint an authorization server that finds the key of a client by its certificate, as
+      # Microsoft Entra ID does: the assertion has to name the certificate in its
+      # <tt>x5t#S256</tt> header (RFC 7515, section 4.1.8) and to be signed with its key. A +kid+
+      # does not find a certificate.
       def require_private_key_jwt(*client_keys)
-        keys = client_keys.flatten.map { |key| Testing.public_jwk(key) }
+        keys = client_keys.flatten.map do |key|
+          case key
+          when TlsIdentity then Testing.certificate_jwk(key.certificate)
+          when OpenSSL::X509::Certificate then Testing.certificate_jwk(key)
+          else Testing.public_jwk(key)
+          end
+        end
         @mutex.synchronize { @client_auth.require_private_key_jwt(keys) }
         nil
       end
@@ -448,7 +460,9 @@ module EasySsf
         sign_set(set_claims(event_type, subject_id))
       end
 
-      # Signs the claims as a SET: typed +secevent+jwt+, with the transmitter's key.
+      # Signs the claims as a SET: typed +secevent+jwt+, with the transmitter's key. Claims
+      # given as JSON text (a String) are signed as they are, for a SET no JSON writer produces:
+      # an escaped surrogate without its pair, a member twice.
       def sign_set(claims)
         Testing.sign(@key, Signing::SECEVENT_JWT_TYPE, claims)
       end

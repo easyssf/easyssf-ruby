@@ -20,10 +20,6 @@ module EasySsf
   # Every call blocks until the transmitter answered and raises StreamError if it failed. Safe for
   # concurrent use.
   class StreamClient
-    ERROR_MEMBERS = %w[err error description error_description].freeze
-    MAX_ERROR_LENGTH = 300
-    private_constant :ERROR_MEMBERS, :MAX_ERROR_LENGTH
-
     # Where the endpoints come from, a MetadataResolver.
     attr_reader :metadata_resolver
     # What the calls go through, an Authorizer.
@@ -103,31 +99,39 @@ module EasySsf
       check_issuer(parse_stream(exchange("GET", url, nil, Endpoint::CONFIGURATION)))
     end
 
-    # Creates a stream (<tt>POST configuration_endpoint</tt>), see StreamConfiguration.push and
-    # StreamConfiguration.poll.
+    # Creates a stream (<tt>POST configuration_endpoint</tt>), see StreamRequest.push and
+    # StreamRequest.poll. A StreamConfiguration is taken as until 0.9.0, with all its members
+    # sent as they are; that is deprecated and removed in 0.11.0.
     #
     # Raises IssuerMismatchError if the transmitter created the stream with another issuer than
     # its own, the stream must not be used then; StreamError if the call failed.
     def create_stream(stream)
-      check_issuer(parse_stream(exchange("POST", configuration_endpoint, stream.claims, Endpoint::CONFIGURATION)))
+      members = Internal.members_of(stream, "create_stream with a StreamConfiguration")
+      check_issuer(parse_stream(exchange("POST", configuration_endpoint, members, Endpoint::CONFIGURATION)))
     end
 
-    # Updates the given members of a stream (<tt>PATCH configuration_endpoint</tt>), the others
-    # are left as they are. +changes+ is a Hash of the members.
+    # Updates the members of a stream the request says (<tt>PATCH configuration_endpoint</tt>),
+    # the others are left as they are: <tt>StreamRequest.new(description: "...")</tt> changes
+    # the description. A Hash of members is taken as until 0.9.0; that is deprecated and removed
+    # in 0.11.0.
     #
     # Raises IssuerMismatchError if the stream has another issuer than the transmitter,
     # StreamError if the call failed.
     def update_stream(stream_id, changes)
-      body = Internal.with_stream_id(changes, stream_id)
+      members = Internal.members_of(changes, "update_stream(stream_id, changes) with a Hash")
+      body = Internal.with_stream_id(members, stream_id)
       check_issuer(parse_stream(exchange("PATCH", configuration_endpoint, body, Endpoint::CONFIGURATION)))
     end
 
-    # Replaces the configuration of a stream (<tt>PUT configuration_endpoint</tt>).
+    # Replaces the configuration of a stream (<tt>PUT configuration_endpoint</tt>). A
+    # StreamConfiguration is taken as until 0.9.0, with all its members sent as they are; that
+    # is deprecated and removed in 0.11.0.
     #
     # Raises IssuerMismatchError if the stream has another issuer than the transmitter,
     # StreamError if the call failed.
     def replace_stream(stream_id, stream)
-      body = Internal.with_stream_id(stream.claims, stream_id)
+      members = Internal.members_of(stream, "replace_stream with a StreamConfiguration")
+      body = Internal.with_stream_id(members, stream_id)
       check_issuer(parse_stream(exchange("PUT", configuration_endpoint, body, Endpoint::CONFIGURATION)))
     end
 
@@ -235,38 +239,40 @@ module EasySsf
           endpoint: endpoint, sleep: @sleep || Kernel.method(:sleep)
         )
       rescue StandardError => e
-        raise StreamError.new(0, e, "#{method} #{url} failed")
+        # the endpoint is one the transmitter provides and may hold a token: named by what it is
+        # for, not by its URL
+        raise StreamError.new(0, e, "#{method} at the #{what(endpoint)} of the transmitter failed")
       end
       unless response.successful?
-        raise StreamError.new(response.status, nil,
-                              "#{method} #{url} failed with status #{response.status}#{error_of(response.body, body)}")
+        raise StreamError.new(
+          response.status, nil,
+          "#{method} at the #{what(endpoint)} of the transmitter failed with status #{response.status}" \
+          "#{error_of(response.body)}"
+        )
       end
 
       response.body
     end
 
+    # What an endpoint of the transmitter is for, for a message that does not name its URL.
+    def what(endpoint)
+      "#{endpoint.to_s.tr("-_", "  ")} endpoint"
+    end
+
     # What the transmitter says about a failed call, for the message of the error, which is
-    # logged and shown by health checks. Only the error code and description of an error document
-    # are taken (SSF 1.0 leaves the body of an error response open, transmitters answer with
-    # +err+ and +description+ or with the +error+ and +error_description+ of OAuth 2.0), not the
-    # body as it is: a transmitter that echoes the rejected stream configuration would put the
-    # +authorization_header+ of the push endpoint into the logs.
-    def error_of(response_body, request_body)
+    # logged and shown by health checks: the error code of an error document if it is one that is
+    # known (SSF 1.0 leaves the body of an error response open, transmitters answer with +err+ or
+    # with the +error+ of OAuth 2.0), and nothing else. The description is text of the
+    # transmitter, which may quote a URL or echo the rejected stream configuration with the
+    # +authorization_header+ of the push endpoint, and so may what it puts where a code belongs.
+    def error_of(response_body)
       begin
         document = Claims.parse(response_body)
       rescue ArgumentError
         return ""
       end
-      parts = ERROR_MEMBERS.filter_map { |member| document[member].is_a?(String) ? document[member].strip : nil }
-      text = parts.reject(&:empty?).join(", ")
-      return "" if text.empty?
-
-      result = ": #{text}"
-      result = "#{result[0, MAX_ERROR_LENGTH]}..." if result.length > MAX_ERROR_LENGTH
-      # a description may quote the request all the same
-      secret = Claims.string_member(Claims.object_member(request_body, "delivery"), "authorization_header")
-      result = result.gsub(secret, "***") unless secret.nil?
-      result
+      code = %w[err error].filter_map { |member| EasySsf.known_error_code(document[member]) }.first
+      code.nil? ? "" : ": #{code}"
     end
 
     def parse_stream(body)
@@ -274,11 +280,7 @@ module EasySsf
     end
 
     def parse_status(body)
-      claims = parse_object(body)
-      StreamStatus.new(
-        stream_id: Claims.string_member(claims, "stream_id"), status: Claims.string_member(claims, "status"),
-        reason: Claims.string_member(claims, "reason")
-      )
+      StreamStatus.from_claims(parse_object(body))
     end
 
     def parse_object(body)
@@ -299,6 +301,16 @@ module EasySsf
       end
       parameters << "stream_id=#{URI.encode_www_form_component(stream_id.to_s)}"
       "#{base}?#{parameters.join("&")}"
+    end
+
+    # The body of a create, update or replace: the claims of a StreamRequest, or what the caller
+    # gave as until 0.9.0, a StreamConfiguration or a Hash, with a deprecation warning that names
+    # the caller of the stream client.
+    def self.members_of(given, what)
+      return given.claims if given.is_a?(StreamRequest)
+
+      warn "#{what} is deprecated and removed in 0.11.0, use a StreamRequest", category: :deprecated, uplevel: 2
+      given.is_a?(StreamConfiguration) ? given.claims.dup : given.to_h
     end
 
     # The body of a request about a stream: the +stream_id+ first, then the members of +body+.

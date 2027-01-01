@@ -46,24 +46,43 @@ module EasySsf
       end
 
       # A registrar that discovers, updates or creates the stream the receiver wants (+desired+,
-      # see StreamConfiguration.push and StreamConfiguration.poll) and makes it known through
-      # +stream+ (a ReceiverStream); +client+ is the StreamClient.
+      # see StreamRequest.push and StreamRequest.poll) and makes it known through +stream+ (a
+      # ReceiverStream); +client+ is the StreamClient. A stream of the transmitter with the same
+      # delivery is used as it is if it satisfies the request (StreamConfiguration#satisfies?)
+      # and updated otherwise.
+      #
+      # A StreamConfiguration is taken as until 0.9.0: all its members are sent as they are when
+      # the stream is created, and its delivery, events and description when it is updated. That
+      # is deprecated and removed in 0.11.0.
+      #
+      # Raises ArgumentError if the request names no delivery.
       def for_managed_stream(client, stream, desired, delete_on_shutdown: false, initial_retry_delay: nil,
                              logger: nil)
+        if desired.is_a?(StreamConfiguration)
+          warn "for_managed_stream with a StreamConfiguration is deprecated and removed in 0.11.0, use a " \
+               "StreamRequest", category: :deprecated, uplevel: 1
+        end
         new(client, stream, desired: desired, delete_on_shutdown: delete_on_shutdown,
                             initial_retry_delay: initial_retry_delay, logger: logger)
       end
     end
 
     # +client+ is the StreamClient, +stream+ the ReceiverStream the stream is made known through;
-    # +existing_id+ the identifier of the stream to look up, or +desired+ the StreamConfiguration
-    # of the stream to manage. See the constructors.
+    # +existing_id+ the identifier of the stream to look up, or +desired+ the StreamRequest of
+    # the stream to manage. See the constructors.
+    #
+    # Raises ArgumentError if +desired+ names no delivery.
     def initialize(client, stream, existing_id: nil, desired: nil, delete_on_shutdown: false,
                    initial_retry_delay: nil, logger: nil)
       @client = client
       @stream = stream
       @existing_id = existing_id
-      @desired = desired
+      # a configuration is what the caller asked for until 0.9.0: its members are sent as they
+      # are, and the request read from it says whether a stream is the one asked for
+      @created_from = desired.is_a?(StreamConfiguration) ? desired : nil
+      @desired = desired.is_a?(StreamConfiguration) ? desired.request : desired
+      raise ArgumentError, "the stream a receiver manages needs a delivery" if !@desired.nil? && @desired.delivery.nil?
+
       @delete_on_shutdown = delete_on_shutdown
       @initial_retry_delay = initial_retry_delay
       @logger = logger
@@ -171,7 +190,7 @@ module EasySsf
             @client.delete_stream(stream_id)
             logger.info { "Deleted SSF stream stream=#{stream_id}" }
           rescue StandardError => e
-            logger.warn { "Could not delete SSF stream stream=#{stream_id} error=#{e.message}" }
+            logger.warn { "Could not delete SSF stream stream=#{stream_id} error=#{Uris.reason_of(e)}" }
           end
         end
       end
@@ -198,7 +217,7 @@ module EasySsf
     def register_in_background(run)
       register_with_retries(run)
     rescue StandardError => e
-      logger.error { "The registration of the SSF stream ended with an error error=#{e.class}: #{e.message}" }
+      logger.error { "The registration of the SSF stream ended with an error error=#{Uris.reason_of(e)}" }
     ensure
       # the thread clears its own run when it ends, so that running? tells the truth and start
       # works again; not when stop took the run already
@@ -217,13 +236,15 @@ module EasySsf
         rescue IssuerMismatchError => e
           # trying again would only find or create the same stream
           logger.error { "Not using the SSF stream error=#{e.message}" } if
-            record(run, StreamRegistrarState::FAILED, e.message)
+            record(run, StreamRegistrarState::FAILED, e.message) # the words of easyssf
           return
         rescue StandardError => e
           # a registration that stop ended reports no error of its own
-          return unless record(run, StreamRegistrarState::REGISTERING, e.message)
+          # the words of easyssf, the type of anything else
+          reason = Uris.reason_of(e)
+          return unless record(run, StreamRegistrarState::REGISTERING, reason)
 
-          logger.warn { "Could not set up the SSF stream, trying again retry_in=#{delay} error=#{e.message}" }
+          logger.warn { "Could not set up the SSF stream, trying again retry_in=#{delay} error=#{reason}" }
         end
         return unless wait(run, delay)
 
@@ -284,9 +305,10 @@ module EasySsf
         delete_quietly(@client, stream.stream_id) if created && @delete_on_shutdown
         return nil
       end
+      # without the delivery endpoint: the one of a polled stream is the transmitter's and may
+      # hold a token
       logger.info do
         "#{action} SSF stream stream=#{stream.stream_id} delivery=#{stream.delivery_method_uri} " \
-          "endpoint=#{stream.delivery_endpoint_url} " \
           "events=#{stream.events_delivered.map { |event| EventTypes.alias_of(event) }.inspect} " \
           "audience=#{stream.audience.inspect}"
       end
@@ -296,18 +318,16 @@ module EasySsf
 
     # The stream, what was done about it, and whether it was created.
     def register_managed(client, desired)
+      delivery = desired.delivery # checked when the registrar was made
       streams = client.streams
       streams.each do |existing|
-        next unless EasySsf.has_desired_delivery?(existing, desired)
-        if EasySsf.has_desired_events?(existing, desired) &&
-           EasySsf.has_desired_authorization_header?(existing, desired)
-          return [existing, "Using existing", false]
-        end
+        next unless delivery.same_target_as?(existing.delivery)
+        return [existing, "Using existing", false] if existing.satisfies?(desired)
 
-        return [client.update_stream(existing.stream_id, EasySsf.changes_for(desired)), "Updated", false]
+        return [update(client, existing.stream_id, desired), "Updated", false]
       end
       begin
-        [client.create_stream(desired), "Created", true]
+        [create(client, desired), "Created", true]
       rescue IssuerMismatchError => e
         # the stream was created but must not be used, and trying again would only create
         # another one
@@ -317,8 +337,23 @@ module EasySsf
         # the transmitter allows a single stream per receiver and it is configured differently
         raise unless e.status == 409 && streams.size == 1
 
-        [client.update_stream(streams[0].stream_id, EasySsf.changes_for(desired)), "Updated", false]
+        [update(client, streams[0].stream_id, desired), "Updated", false]
       end
+    end
+
+    def create(client, desired)
+      return client.create_stream(desired) if @created_from.nil?
+
+      # the caller was told when it gave the configuration
+      Internal.without_deprecations { client.create_stream(@created_from) }
+    end
+
+    def update(client, stream_id, desired)
+      return client.update_stream(stream_id, desired) if @created_from.nil?
+
+      # as until 0.9.0: the delivery with all its members, also ones this library does not know,
+      # the events and the description
+      Internal.without_deprecations { client.update_stream(stream_id, EasySsf.changes_for(@created_from)) }
     end
 
     def delete_quietly(client, stream_id)
@@ -326,12 +361,14 @@ module EasySsf
 
       client.delete_stream(stream_id)
     rescue StandardError => e
-      logger.warn { "Could not delete SSF stream stream=#{stream_id} error=#{e.message}" }
+      logger.warn { "Could not delete SSF stream stream=#{stream_id} error=#{Uris.reason_of(e)}" }
     end
   end
 
   class << self
     # Whether the stream requests the events the desired configuration requests, aliases resolved.
+    # Superseded by StreamConfiguration#satisfies?, like the other +has_desired_...+ functions
+    # and changes_for, which compare two configurations as until 0.9.0.
     def has_desired_events?(stream, desired)
       have = stream.events_requested.map { |event| EventTypes.resolve(event) }
       want = desired.events_requested.map { |event| EventTypes.resolve(event) }
@@ -368,6 +405,17 @@ module EasySsf
 
   # Helpers of the receiver, not API.
   module Internal
+    # Runs the block without the deprecation warnings of Kernel#warn, for what the library calls
+    # for a caller that was warned already. The setting is one of the process: another thread
+    # that is warned meanwhile is not told.
+    def self.without_deprecations
+      before = Warning[:deprecated]
+      Warning[:deprecated] = false
+      yield
+    ensure
+      Warning[:deprecated] = before
+    end
+
     # The +authorization_header+ of the delivery of a stream, +nil+ if it has none.
     def self.delivery_authorization_header(stream)
       header = Claims.object_member(stream.claims, "delivery")&.[]("authorization_header")

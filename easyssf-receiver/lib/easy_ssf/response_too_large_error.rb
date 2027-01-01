@@ -14,7 +14,9 @@ module EasySsf
     def initialize(url, max_size)
       @url = url
       @max_size = max_size
-      super("The response of #{url} is larger than the #{max_size} bytes accepted")
+      # where it came from is at the error for whoever handles it: a URL of the transmitter may
+      # hold a token and is not named
+      super("The response of the transmitter is larger than the #{max_size} bytes accepted")
     end
   end
 end

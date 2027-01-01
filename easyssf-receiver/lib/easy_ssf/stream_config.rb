@@ -13,7 +13,8 @@ module EasySsf
     setting :management, :string, STREAM_MANAGEMENT_NONE
     # The stream to look up, if the transmitter assigned one out of band.
     setting :id, :string
-    # The event types to request (alias or URI).
+    # The event types to request: by alias or URI, and the name of a family for all its event
+    # types (+caep+, +risc+, +scim+, or one of +event-families+ that names event types).
     setting :events_requested, :strings
     # The description of the stream.
     setting :description, :string

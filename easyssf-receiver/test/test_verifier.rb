@@ -564,6 +564,115 @@ class VerifierTest < Minitest::Test
     assert_equal ErrorCode::INVALID_REQUEST, rejected.code
   end
 
+  # The claims as JSON text in which the placeholder is an escaped surrogate without its pair,
+  # which no JSON writer produces (RFC 8259, section 8.2).
+  def not_unicode(claims)
+    JSON.generate(claims).gsub("PLACEHOLDER", "\\uD800")
+  end
+
+  def test_rejects_text_that_is_not_unicode_wherever_it_is
+    transmitter = TestTransmitter.new
+    v = verifier(transmitter)
+    claims = transmitter.set_claims("CaepSessionRevoked", alice(transmitter))
+    invalid = ErrorCode::INVALID_REQUEST
+
+    assert_equal invalid, code(v, transmitter.sign_set(not_unicode(claims.merge("jti" => "PLACEHOLDER"))))
+    # in a claim the verifier does not read
+    assert_equal invalid, code(v, transmitter.sign_set(not_unicode(claims.merge("txn" => "txn-PLACEHOLDER"))))
+    # inside an event, as a value and as the name of a member
+    [{ "reason_admin" => { "en" => ["PLACEHOLDER"] } }, { "PLACEHOLDER" => 1 }].each do |payload|
+      with_payload = transmitter.set_claims_with_payload("CaepSessionRevoked", alice(transmitter), payload)
+
+      assert_equal invalid, code(v, transmitter.sign_set(not_unicode(with_payload)))
+    end
+    # in the header, which is written by hand: JSON.generate does not write the escape
+    header = { "alg" => "RS256", "typ" => SECEVENT_JWT_TYPE, "kid" => transmitter.key.key_id, "cty" => "PLACEHOLDER" }
+    input = "#{b64(not_unicode(header))}.#{b64(JSON.generate(claims))}"
+    signed = "#{input}.#{b64(transmitter.key.key.sign("SHA256", input))}"
+
+    assert_equal invalid, code(v, signed)
+  end
+
+  # Ruby only: what a parser hands on, as the json gem did before 2.10 for an escaped surrogate
+  # without its pair, is no valid UTF-8, and the check of the verifier is what refuses it then
+  def test_tells_text_that_is_unicode_from_text_that_is_not
+    lone = "\xED\xA0\x80".dup.force_encoding(Encoding::UTF_8)
+
+    refute EasySsf::Unicode.well_formed?(lone)
+    refute EasySsf::Unicode.well_formed?("\xED\xA0\x80".b)
+    assert EasySsf::Unicode.well_formed?("\u{1F600}")
+    assert EasySsf::Unicode.well_formed?("a\u0000b")
+    refute EasySsf::Unicode.unicode?({ "events" => { "urn:x" => { "reasons" => ["ok", lone] } } })
+    refute EasySsf::Unicode.unicode?({ lone => 1 })
+    assert EasySsf::Unicode.unicode?({ "a" => [1, nil, true, 1.5, { "b" => "c" }] })
+    assert_equal "a\uFFFDb\uFFFD", EasySsf::Unicode.storable("a\u0000b\xFF".dup.force_encoding(Encoding::UTF_8))
+    assert_equal "plain", EasySsf::Unicode.storable("plain")
+  end
+
+  def test_rejects_jti_that_holds_nul
+    # Unicode and valid in JSON as \u0000, but PostgreSQL keeps it in no text column
+    transmitter = TestTransmitter.new
+    claims = transmitter.set_claims("CaepSessionRevoked", alice(transmitter))
+    claims["jti"] = "order-\u0000-1"
+    rejected = assert_raises(RejectedError) { verifier(transmitter).verify(transmitter.sign_set(claims)) }
+
+    assert_includes rejected.message, "U+0000"
+    assert_equal ErrorCode::INVALID_REQUEST, rejected.code
+  end
+
+  def test_rejects_event_without_an_event_type
+    # RFC 8417, section 2.2: the name of an event is a URI
+    ["", "   ", "\t"].each do |name|
+      transmitter = TestTransmitter.new
+      claims = transmitter.set_claims("CaepSessionRevoked", alice(transmitter))
+      claims["events"][name] = {}
+      rejected = assert_raises(RejectedError, name.inspect) do
+        verifier(transmitter).verify(transmitter.sign_set(claims))
+      end
+
+      assert_includes rejected.message, "without an event type"
+      assert_equal ErrorCode::INVALID_REQUEST, rejected.code
+    end
+  end
+
+  def test_accepts_escaped_surrogates_that_are_a_pair
+    transmitter = TestTransmitter.new
+    claims = transmitter.set_claims("CaepSessionRevoked", alice(transmitter))
+    text = JSON.generate(claims.merge("txn" => "PLACEHOLDER")).gsub("PLACEHOLDER", "\\uD83D\\uDE00")
+
+    assert_equal "\u{1F600}", verifier(transmitter).verify(transmitter.sign_set(text)).txn
+  end
+
+  # +setOfAKeptKeyDoesNotEndAnOutageOfTheJwkSet+ of the Java library, not in the Python suite. A
+  # transmitter changes its key while its JWK Set cannot be read: a SET of the new key cannot be
+  # verified for now, which says nothing about the SET, and a SET of the key that is still kept
+  # is verified meanwhile, which says nothing about the JWK Set either. Here the source of the
+  # keys remembers when it last read them, and nothing else, so there is no state a verified SET
+  # could reset. Changed: the keys are read again for an unknown key at most once per rate limit
+  # counted from the last time they were read, the first time included, so the clock is moved
+  # past it; within it the SET of the new key is refused with invalid_key, as in the Python port.
+  def test_set_of_a_kept_key_does_not_end_an_outage_of_the_jwk_set
+    transmitter = TestTransmitter.new
+    clock = Testing::ManualClock.new
+    away = false
+    client = Testing.client_for(transmitter) do |request|
+      raise Faraday::ConnectionFailed, "away" if away && request.url.to_s == transmitter.jwks_url
+    end
+    keys = HttpJwkSetSource.new(client, transmitter.jwks_url, refresh_rate_limit: 30, clock: clock)
+    v = JwtVerifier.new(transmitter.issuer, keys, options)
+    claims = transmitter.set_claims("CaepSessionRevoked", alice(transmitter))
+    of_kept_key = transmitter.sign_set(claims)
+    of_new_key = sign(Testing.generate_key(2048, "rotated"), SECEVENT_JWT_TYPE, claims)
+    v.verify(of_kept_key)
+    away = true
+
+    assert_equal ErrorCode::INVALID_KEY, code(v, of_new_key), "within the rate limit the keys are not read again"
+    clock.advance(31)
+    assert_raises(TransmitterUnavailableError) { v.verify(of_new_key) }
+    v.verify(of_kept_key)
+    assert_raises(TransmitterUnavailableError) { v.verify(of_new_key) }
+  end
+
   def test_knows_its_issuer_only
     transmitter = TestTransmitter.new
     v = verifier(transmitter)
@@ -580,5 +689,260 @@ class VerifierTest < Minitest::Test
     refute routing.knows_issuer?("https://other.example")
     refute routing.knows_issuer?("")
     refute routing.knows_issuer?(nil)
+  end
+
+  # SsfSetPolicy, SsfSetMaxAgePolicy and SsfSetPolicies
+
+  NOON = Time.utc(2026, 6, 1, 12, 0)
+  MINUTE = 60
+  HOUR = 3600
+
+  def token_at(issued_at, *events)
+    EventToken.from_claims(
+      { "iss" => "https://transmitter.example", "jti" => EasySsf.new_jti, "iat" => issued_at.to_i,
+        "events" => events.to_h { |event| [EventTypes.resolve(event), {}] } }
+    )
+  end
+
+  def refused(policy, token)
+    rejected = assert_raises(RejectedError) { policy.check(token) }
+
+    assert_equal ErrorCode::INVALID_REQUEST, rejected.code
+    rejected
+  end
+
+  def test_rejects_set_that_is_older_than_it_may_be
+    transmitter = TestTransmitter.new
+    v = verifier(transmitter)
+    claims = transmitter.set_claims("CaepSessionRevoked", alice(transmitter))
+    hour_old = transmitter.sign_set(claims.merge("iat" => Time.now.to_i - 3600))
+    # any age unless a policy says otherwise
+    v.verify(hour_old)
+    v.add_policy(MaxAgePolicy.new(30 * MINUTE))
+
+    assert_equal ErrorCode::INVALID_REQUEST, code(v, hour_old)
+    v.verify(transmitter.sign_set(claims))
+  end
+
+  def test_set_is_held_to_the_age_of_its_event_type_then_of_its_family_then_of_all
+    clock = Testing::ManualClock.new(NOON)
+    policy = MaxAgePolicy.new(6 * HOUR, by_family: { EventFamily::CAEP => HOUR },
+                                        by_event_type: { "CaepSessionRevoked" => 5 * MINUTE }, clock: clock)
+
+    assert_equal 5 * MINUTE, policy.max_age_of(EventTypes::CAEP_SESSION_REVOKED)
+    assert_equal HOUR, policy.max_age_of("CaepCredentialChange")
+    assert_equal 6 * HOUR, policy.max_age_of("RiscAccountDisabled")
+    assert_equal 6 * HOUR, policy.max_age_of("https://events.example/custom")
+
+    policy.check(token_at(NOON - 299, "CaepSessionRevoked"))
+
+    assert_includes refused(policy, token_at(NOON - 301, "CaepSessionRevoked")).description, "CaepSessionRevoked"
+    policy.check(token_at(NOON - 3599, "CaepCredentialChange"))
+    refused(policy, token_at(NOON - 3601, "CaepCredentialChange"))
+    policy.check(token_at(NOON - 3601, "RiscAccountDisabled"))
+    refused(policy, token_at(NOON - (7 * HOUR), "RiscAccountDisabled"))
+    # a SET with several events is held to the shortest of their ages
+    several = token_at(NOON - 301, "RiscAccountDisabled", "CaepSessionRevoked")
+
+    assert_includes refused(policy, several).description, "CaepSessionRevoked"
+
+    # nothing said of an event: any age
+    caep_only = MaxAgePolicy.new(by_family: { EventFamily::CAEP => HOUR }, clock: clock)
+
+    assert_nil caep_only.max_age_of("RiscAccountDisabled")
+    caep_only.check(token_at(NOON - (30 * 24 * HOUR), "RiscAccountDisabled"))
+
+    refute_predicate caep_only, :empty?
+
+    # the event types of a profile the library has no family for, by what their URIs start with:
+    # the longest start counts, and an event type comes before it
+    wise = "https://schemas.openid.net/secevent/wise/event-type/"
+    by_namespace = MaxAgePolicy.new(
+      6 * HOUR,
+      by_namespace: { "https://schemas.openid.net/secevent/" => 2 * HOUR, wise => 10 * MINUTE },
+      by_event_type: { "#{wise}credential-compromised" => MINUTE }, clock: clock
+    )
+
+    assert_equal 10 * MINUTE, by_namespace.max_age_of("#{wise}workload-disabled")
+    assert_equal MINUTE, by_namespace.max_age_of("#{wise}credential-compromised")
+    assert_equal 2 * HOUR, by_namespace.max_age_of("CaepSessionRevoked")
+    assert_equal 6 * HOUR, by_namespace.max_age_of("https://events.example/custom")
+    assert_includes refused(by_namespace, token_at(NOON - 601, "#{wise}workload-disabled")).description,
+                    "workload-disabled"
+  end
+
+  def test_max_age_policy_reads_the_names_a_configuration_has
+    wise = "https://schemas.openid.net/secevent/wise/event-type/"
+    EventFamily.register("wise", wise)
+    by_name = MaxAgePolicy.of_names(
+      nil,
+      { "caep" => HOUR, "WISE" => 30 * MINUTE, "https://events.example/billing/" => 20 * MINUTE,
+        "urn:example:events:" => 15 * MINUTE, "CaepSessionRevoked" => 5 * MINUTE }
+    )
+
+    assert_equal HOUR, by_name.max_age_of("CaepCredentialChange")
+    assert_equal 30 * MINUTE, by_name.max_age_of("#{wise}workload-disabled")
+    assert_equal 20 * MINUTE, by_name.max_age_of("https://events.example/billing/invoice-paid")
+    assert_equal 15 * MINUTE, by_name.max_age_of("urn:example:events:thing")
+    assert_equal 5 * MINUTE, by_name.max_age_of("CaepSessionRevoked")
+    assert_nil by_name.max_age_of("RiscAccountDisabled")
+    # a configuration does not always keep the case of an alias
+    lower = MaxAgePolicy.of_names(nil, { "caepsessionrevoked" => 5 * MINUTE })
+
+    assert_equal 5 * MINUTE, lower.max_age_of(EventTypes::CAEP_SESSION_REVOKED)
+    # and a name that is no event type would be a limit for nothing
+    no_name = assert_raises(ArgumentError) { MaxAgePolicy.of_names(nil, { "CaepSesionRevoked" => 5 * MINUTE }) }
+
+    assert_includes no_name.message, "CaepSesionRevoked"
+    no_alias = assert_raises(ArgumentError) { MaxAgePolicy.new(by_event_type: { "NoSuchAlias" => 5 * MINUTE }) }
+
+    assert_includes no_alias.message, "NoSuchAlias"
+    assert_predicate MaxAgePolicy.new, :empty?
+    assert_includes assert_raises(ArgumentError) { MaxAgePolicy.new(0) }.message, "positive"
+  end
+
+  def test_two_max_age_policies_with_the_same_limits_are_equal
+    clock = Testing::ManualClock.new(NOON)
+    one = MaxAgePolicy.new(HOUR, by_event_type: { "CaepSessionRevoked" => 5 * MINUTE }, clock: clock)
+    same = MaxAgePolicy.of_names(HOUR, { "caepsessionrevoked" => 5 * MINUTE }, clock: clock)
+
+    assert_equal one, same
+    assert_equal one.hash, same.hash
+    refute_equal one, MaxAgePolicy.new(2 * HOUR, clock: clock)
+    refute_equal one, MaxAgePolicy.new(HOUR, by_event_type: { "CaepSessionRevoked" => 5 * MINUTE },
+                                             clock: Testing::ManualClock.new(NOON))
+  end
+
+  # A policy of an application.
+  class NoCredentialChanges
+    include EasySsf::SetPolicy
+
+    attr_reader :asked
+
+    def initialize
+      @asked = []
+    end
+
+    def check(token)
+      @asked << token.jti
+      return unless token.events.key?(EasySsf::EventTypes::CAEP_CREDENTIAL_CHANGE)
+
+      raise EasySsf::RejectedError.new(EasySsf::ErrorCode::ACCESS_DENIED, "No credential changes from this transmitter")
+    end
+  end
+
+  def test_policy_of_the_application_is_asked_about_a_verified_set
+    transmitter = TestTransmitter.new
+    v = verifier(transmitter)
+    policy = NoCredentialChanges.new
+    v.add_policy(policy)
+    v.verify(transmitter.set("CaepSessionRevoked", alice(transmitter)))
+
+    assert_equal ErrorCode::ACCESS_DENIED, code(v, transmitter.set("CaepCredentialChange", alice(transmitter)))
+    assert_equal 2, policy.asked.length
+    # not about one that is no SET of the transmitter
+    claims = transmitter.set_claims("CaepSessionRevoked", alice(transmitter))
+
+    assert_equal ErrorCode::INVALID_ISSUER, code(v, transmitter.sign_set(claims.merge("iss" => "https://other.example")))
+    assert_equal 2, policy.asked.length
+    assert v.remove_policy(policy)
+    refute v.remove_policy(policy)
+    v.verify(transmitter.set("CaepCredentialChange", alice(transmitter)))
+  end
+
+  # Ruby only: a policy may be anything that responds to call
+  def test_proc_is_a_policy
+    transmitter = TestTransmitter.new
+    v = verifier_with(transmitter, options.with(policies: [
+                                                  lambda { |token|
+                                                    raise RejectedError.new(ErrorCode::ACCESS_DENIED, "no") if token.txn
+                                                  }
+                                                ]))
+    claims = transmitter.set_claims("CaepSessionRevoked", alice(transmitter))
+    v.verify(transmitter.sign_set(claims))
+
+    assert_equal ErrorCode::ACCESS_DENIED, code(v, transmitter.sign_set(claims.merge("txn" => "t")))
+  end
+
+  # A verifier of an application, which has no way of its own to take policies.
+  class OtherVerifier
+    include EasySsf::Verifier
+
+    def initialize(test)
+      @test = test
+    end
+
+    def knows_issuer?(issuer)
+      issuer == "https://transmitter.example"
+    end
+
+    def verify(encoded_set)
+      @test.token_at(Time.now.utc, encoded_set)
+    end
+  end
+
+  def test_policies_are_asked_about_what_another_verifier_has_verified
+    first = NoCredentialChanges.new
+    second = NoCredentialChanges.new
+    v = EasySsf.with_policies(OtherVerifier.new(self), [first, second])
+
+    assert_kind_of PolicyVerifier, v
+    assert_kind_of KnowsIssuer, v
+    assert v.knows_issuer?("https://transmitter.example")
+    refute v.knows_issuer?("https://made-up.example")
+    v.verify("CaepSessionRevoked")
+
+    assert_equal [1, 1], [first.asked.length, second.asked.length], "in order, each once"
+    assert_raises(RejectedError) { v.verify("CaepCredentialChange") }
+    assert_equal [2, 1], [first.asked.length, second.asked.length], "the first refusal ends it"
+  end
+
+  def test_policy_that_refuses_is_asked_around_a_verifier_of_another_kind
+    other = OtherVerifier.new(self)
+    late = Testing::ManualClock.new(NOON + (900 * 24 * HOUR * 10))
+    applied = EasySsf.apply_policies(other, [MaxAgePolicy.new(5 * MINUTE, clock: late)])
+
+    refute_same other, applied
+    assert_raises(RejectedError) { applied.verify("CaepSessionRevoked") }
+  end
+
+  def test_verifier_that_another_one_is_put_around_keeps_its_policies
+    transmitter = TestTransmitter.new
+    inner = verifier(transmitter)
+    own = NoCredentialChanges.new
+    inner.add_policy(own)
+    outer = EasySsf.with_policies(inner, [NoCredentialChanges.new])
+
+    assert_equal [own], inner.policies, "the verifier inside lost what it demands"
+    assert_equal ErrorCode::ACCESS_DENIED, code(inner, transmitter.set("CaepCredentialChange", alice(transmitter)))
+    assert_raises(RejectedError) { outer.verify(transmitter.set("CaepCredentialChange", alice(transmitter))) }
+  end
+
+  def test_verifier_of_the_library_is_not_given_an_age_limit_it_has_a_second_time
+    clock = Testing::ManualClock.new(NOON)
+    v = verifier(TestTransmitter.new)
+    v.add_policy(MaxAgePolicy.new(HOUR, clock: clock))
+
+    assert_same v, EasySsf.apply_policies(v, [MaxAgePolicy.new(HOUR, clock: clock)])
+    assert_equal 1, v.policies.length
+  end
+
+  def test_verifier_of_the_library_that_has_another_age_limit_is_given_the_one_of_the_configuration_as_well
+    clock = Testing::ManualClock.new(NOON)
+    v = verifier(TestTransmitter.new)
+    v.add_policy(MaxAgePolicy.new(HOUR, clock: clock))
+
+    assert_same v, EasySsf.apply_policies(v, [MaxAgePolicy.new(5 * MINUTE, clock: clock)])
+    assert_equal 2, v.policies.length, "the limit of the configuration was dropped for another one"
+  end
+
+  def test_verifier_is_left_as_it_is_when_nothing_is_demanded
+    other = OtherVerifier.new(self)
+
+    assert_same other, EasySsf.apply_policies(other, [])
+    v = verifier(TestTransmitter.new)
+
+    assert_same v, EasySsf.apply_policies(v, [])
+    assert_empty v.policies
   end
 end

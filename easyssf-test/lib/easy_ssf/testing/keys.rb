@@ -36,6 +36,14 @@ module EasySsf
         JWT::JWK.new(key).export.transform_keys(&:to_s).except("kid")
       end
 
+      # The public key of a certificate (an OpenSSL::X509::Certificate) as a JWK that names the
+      # certificate by <tt>x5t#S256</tt>, the SHA-256 thumbprint of its DER encoding (RFC 7517,
+      # section 4.9).
+      def certificate_jwk(certificate)
+        digest = OpenSSL::Digest::SHA256.digest(certificate.to_der)
+        public_jwk(certificate.public_key).merge("x5t#S256" => Keys.b64(digest))
+      end
+
       # Signs the claims with +RS256+; +typ+ is the +typ+ header, left out if +nil+ or blank.
       # EasySsf::Signing::SECEVENT_JWT_TYPE makes a SET.
       def sign(key, typ, claims)
@@ -49,6 +57,8 @@ module EasySsf
       # +key+ is a SigningKey, whose +key_id+ becomes the +kid+, or a bare OpenSSL::PKey, for a
       # JWS without +kid+.
       #
+      # Claims given as a String are signed as they are, for a payload no JSON writer produces.
+      #
       # Raises ArgumentError for an algorithm that is not supported or does not fit the key.
       def sign_with(key, algorithm, typ, claims)
         header = { "alg" => algorithm }
@@ -57,7 +67,8 @@ module EasySsf
           key = key.key
         end
         header["typ"] = typ unless Claims.blank?(typ)
-        input = "#{Keys.b64(JSON.generate(header))}.#{Keys.b64(JSON.generate(claims))}"
+        payload = claims.is_a?(String) ? claims : JSON.generate(claims)
+        input = "#{Keys.b64(JSON.generate(header))}.#{Keys.b64(payload)}"
         "#{input}.#{Keys.b64(Keys.signature(key, algorithm, input))}"
       end
 

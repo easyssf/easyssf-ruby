@@ -131,6 +131,14 @@ module EasySsf
         else
           failures << "#{key}: must be a mapping of strings (value: #{value.inspect})"
         end
+      when :duration_map
+        return bind_durations(value, key, failures) if value.is_a?(Hash)
+
+        failures << "#{key}: must be a mapping (value: #{value.inspect})"
+      when :families
+        return bind_families(value, key, failures, strict) if value.is_a?(Hash)
+
+        failures << "#{key}: must be a mapping (value: #{value.inspect})"
       when Hash
         return bind_sections(type.values.first, value, key, failures, strict) if value.is_a?(Hash)
 
@@ -154,16 +162,74 @@ module EasySsf
       end
     end
 
+    # Durations by name, bound from a Hash.
+    def self.bind_durations(value, key, failures)
+      value.each_with_object({}) do |(name, element), bound|
+        bound[name.to_s] = EasySsf.parse_duration(element)
+      rescue ArgumentError
+        failures << "#{key}.#{name}: must be a duration such as \"30s\", \"24h\" or a number of seconds " \
+                    "(value: #{element.inspect})"
+      end
+    end
+
+    # The families of +event-families+: each its namespace as text, or a mapping with +namespace+
+    # and +event-types+.
+    def self.bind_families(value, key, failures, strict)
+      value.each_with_object({}) do |(name, element), bound|
+        if element.is_a?(String)
+          bound[name.to_s] = element
+        elsif element.is_a?(Hash)
+          family = bind_family(element, "#{key}.#{name}", failures, strict)
+          bound[name.to_s] = family unless family.nil?
+        else
+          failures << "#{key}.#{name}: must be a namespace or a mapping with one (value: #{element.inspect})"
+        end
+      end
+    end
+
+    # One family of +event-families+ given as a mapping, +nil+ and a failure if it does not fit.
+    def self.bind_family(element, key, failures, strict)
+      members = element.to_h { |member, member_value| [member.to_s.tr("_", "-"), member_value] }
+      known = %w[namespace event-types]
+      if strict
+        (members.keys - known).each do |member|
+          failures << "#{key}.#{member}: unknown setting#{did_you_mean(member, known)}"
+        end
+      end
+      namespace = members["namespace"]
+      named = members["event-types"]
+      if !namespace.is_a?(String)
+        failures << "#{key}.namespace: must be a string (value: #{namespace.inspect})"
+      elsif named.nil?
+        return EventFamilySettings.new(namespace: namespace)
+      elsif named.is_a?(Array) && named.all?(String)
+        return EventFamilySettings.new(namespace: namespace, event_types: named)
+      else
+        failures << "#{key}.event-types: must be a list of strings (value: #{named.inspect})"
+      end
+      nil
+    end
+
     # The value of a setting as a configuration file holds it.
     def self.unbind_value(setting, value)
       case value
       when nil then nil
       when ConfigSection then value.to_h
-      when Hash then value.to_h { |name, element| [name.to_s, element.is_a?(ConfigSection) ? element.to_h : element] }
+      when Hash then value.to_h { |name, element| [name.to_s, unbind_element(setting, element)] }
       when Array then value.dup
       when Enum then value.to_s
       when Numeric then setting.type == :duration ? EasySsf.format_duration(value) : value
       else value
+      end
+    end
+
+    # An element of a mapping as a configuration file holds it.
+    def self.unbind_element(setting, element)
+      case element
+      when ConfigSection then element.to_h
+      when EventFamilySettings then { "namespace" => element.namespace, "event-types" => element.event_types.dup }
+      when Numeric then setting.type == :duration_map ? EasySsf.format_duration(element) : element
+      else element
       end
     end
 

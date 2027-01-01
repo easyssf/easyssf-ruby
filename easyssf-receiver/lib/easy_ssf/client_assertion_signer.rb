@@ -53,8 +53,14 @@ module EasySsf
     # an RSA key also signs with +RS384+, +RS512+, +PS256+, +PS384+ or +PS512+ when asked to.
     #
     # Raises ArgumentError for an empty client id, a key that is not a private RSA or EC key of
-    # the curves P-256, P-384 and P-521, and an algorithm that does not fit the key.
-    def initialize(client_id, private_key, key_id: nil, algorithm: nil)
+    # the curves P-256, P-384 and P-521, an algorithm that does not fit the key, and a
+    # certificate that is not the one of the private key.
+    #
+    # +certificate+ is the certificate of the private key (an OpenSSL::X509::Certificate), for an
+    # authorization server that finds the key of the client by its certificate, Microsoft Entra
+    # ID for instance: the assertion then names it in its <tt>x5t#S256</tt> header, the SHA-256
+    # thumbprint of its DER encoding (RFC 7515, section 4.1.8), next to the +kid+ if one is set.
+    def initialize(client_id, private_key, key_id: nil, algorithm: nil, certificate: nil)
       raise ArgumentError, "the client id must not be empty" if Claims.blank?(client_id)
 
       fitting = self.class.default_algorithm(private_key)
@@ -69,19 +75,24 @@ module EasySsf
       @client_id = client_id.dup.freeze
       @key = private_key
       @key_id = Claims.blank?(key_id) ? nil : key_id.strip.freeze
+      @thumbprint = certificate.nil? ? nil : Internal.certificate_thumbprint(certificate, private_key)
       @algorithm = fitting.dup.freeze
       freeze
     end
 
     # A new assertion for the audience, issued at +now+ (a Time): RFC 7523, section 3 for the
-    # claims.
+    # claims. It has the +typ+ header +JWT+ and the claim +nbf+, the time it was issued at. Both
+    # are optional in RFC 7523 and listed by Microsoft Entra ID; an authorization server that
+    # validates +nbf+ and whose clock is behind the receiver's by more than it tolerates refuses
+    # the assertion as not yet valid.
     def sign(audience, now)
       header = { "alg" => @algorithm, "typ" => "JWT" }
       header["kid"] = @key_id unless @key_id.nil?
+      header["x5t#S256"] = @thumbprint unless @thumbprint.nil?
       issued_at = now.to_i
       claims = {
         "iss" => @client_id, "sub" => @client_id, "aud" => audience, "jti" => EasySsf.new_jti,
-        "iat" => issued_at, "exp" => issued_at + CLIENT_ASSERTION_LIFETIME
+        "iat" => issued_at, "nbf" => issued_at, "exp" => issued_at + CLIENT_ASSERTION_LIFETIME
       }
       token = JWT::Token.new(payload: claims, header: header)
       token.sign!(algorithm: @algorithm, key: @key)
@@ -98,6 +109,32 @@ module EasySsf
   module Internal
     PRIVATE_KEY_BLOCK = /-----BEGIN ((?:ENCRYPTED |RSA |EC )?PRIVATE KEY)-----.*?-----END \1-----/m
     private_constant :PRIVATE_KEY_BLOCK
+
+    CERTIFICATE_BLOCK = /-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----/m
+    private_constant :CERTIFICATE_BLOCK
+
+    # The first certificate block of a PEM document, +nil+ if it has none.
+    def self.certificate_block(content)
+      content.to_s.b[CERTIFICATE_BLOCK]
+    end
+
+    # The <tt>x5t#S256</tt> of a certificate (RFC 7515, section 4.1.8), the SHA-256 digest of its
+    # DER encoding in base64url without padding.
+    #
+    # Raises ArgumentError if the certificate is not the one of the private key.
+    def self.certificate_thumbprint(certificate, private_key)
+      matches = begin
+        certificate.check_private_key(private_key)
+      rescue OpenSSL::OpenSSLError
+        false # a key of another type
+      end
+      unless matches
+        subject = certificate.subject.to_s(OpenSSL::X509::Name::RFC2253)
+        raise ArgumentError, "the certificate #{subject} is not the one of the private key"
+      end
+
+      [OpenSSL::Digest::SHA256.digest(certificate.to_der)].pack("m0").tr("+/", "-_").delete("=").freeze
+    end
 
     # The first private key block of a PEM document, +nil+ if it has none.
     def self.private_key_block(content)
@@ -127,6 +164,22 @@ module EasySsf
       end
       ClientAssertionSigner.default_algorithm(key)
       key
+    end
+
+    # The certificate of <tt>easyssf.receiver.oauth2.private-key-jwt.certificate</tt> (an
+    # OpenSSL::X509::Certificate): the PEM content itself, or its location, a path with or
+    # without the <tt>file:</tt> prefix. Other blocks before the certificate are skipped.
+    #
+    # Raises SystemCallError (or IOError) if the file cannot be read, and ArgumentError if it
+    # holds no certificate that can be read. The message never contains the document.
+    def load_certificate(value)
+      content = value.include?("-----BEGIN ") ? value : File.binread(value.strip.delete_prefix("file:"))
+      block = Internal.certificate_block(content)
+      raise ArgumentError, "it holds no certificate in PEM format" if block.nil?
+
+      OpenSSL::X509::Certificate.new(block)
+    rescue OpenSSL::X509::CertificateError
+      raise ArgumentError, "the certificate cannot be read"
     end
 
     # The private key of <tt>easyssf.receiver.oauth2.private-key-jwt.private-key</tt>: the PEM

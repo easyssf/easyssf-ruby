@@ -36,16 +36,19 @@ module EasySsf
   # +clock_skew+:: how far in the future a SET may be issued according to the local clock, in
   #                seconds; a minute by default.
   # +clock+:: the clock +iat+ is checked against, the system clock by default.
+  # +policies+:: what is demanded of a SET beyond its validity, each a SetPolicy, asked in order
+  #              once the signature and the claims are verified; JwtVerifier#add_policy adds one
+  #              later.
   # +logger+:: where the verifier warns about accepted algorithms that are being deprecated;
   #            EasySsf.logger by default.
   VerifierOptions = Data.define(
     :expected_audiences, :expected_audiences_provider, :accepted_algorithms, :min_rsa_key_size,
-    :require_type_header, :subject_compatibility, :clock_skew, :clock, :logger
+    :require_type_header, :subject_compatibility, :clock_skew, :clock, :logger, :policies
   ) do
     def initialize(expected_audiences: [], expected_audiences_provider: nil,
                    accepted_algorithms: DEFAULT_ACCEPTED_ALGORITHMS, min_rsa_key_size: 2048,
                    require_type_header: true, subject_compatibility: SubjectCompatibilityMode::STRICT,
-                   clock_skew: 60, clock: SYSTEM_CLOCK, logger: nil)
+                   clock_skew: 60, clock: SYSTEM_CLOCK, logger: nil, policies: [])
       super(
         expected_audiences: Array(expected_audiences).dup.freeze,
         expected_audiences_provider: expected_audiences_provider,
@@ -55,7 +58,8 @@ module EasySsf
         subject_compatibility: SubjectCompatibilityMode.of(subject_compatibility),
         clock_skew: clock_skew,
         clock: clock,
-        logger: logger
+        logger: logger,
+        policies: Array(policies).dup.freeze
       )
     end
   end

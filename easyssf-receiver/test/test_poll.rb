@@ -197,6 +197,67 @@ class PollTest < Minitest::Test
     assert_equal 5, transmitter.acknowledged_sets.size
   end
 
+  # Fails on the SET whose +jti+ it is given, and says which SETs it was called for.
+  class FailingOn
+    attr_accessor :jti
+
+    def initialize
+      @lock = Mutex.new
+      @handled = []
+      @jti = nil
+    end
+
+    def call(context)
+      @lock.synchronize { @handled << context.event_token.jti }
+      raise "the handler is down" if context.event_token.jti == @jti
+    end
+
+    def handled
+      @lock.synchronize { @handled.dup }
+    end
+  end
+
+  def test_does_not_fetch_the_backlog_while_no_set_could_be_settled
+    # RFC 8936, section 2.4: a SET that was neither acknowledged nor reported comes back with the
+    # next request, so asking for more would only call the handler that failed on it again
+    transmitter = TestTransmitter.new
+    handler = FailingOn.new
+    p = poller_with(transmitter, processor(transmitter, handler), poller_options(max_events: 1))
+    first = queue(transmitter)
+    second = queue(transmitter)
+    handler.jti = first
+
+    assert_equal 1, p.poll_now
+    assert_equal 1, transmitter.poll_requests, "more was asked for although nothing was settled"
+    assert_equal [first], handler.handled, "the failing handler was called again within the poll"
+    assert_empty transmitter.acknowledged_sets
+    # the next poll tries again, and the backlog is fetched once the handler recovered
+    handler.jti = nil
+
+    assert_equal 2, p.poll_now
+    assert_equal [first, second], transmitter.acknowledged_sets
+  end
+
+  def test_fetches_the_backlog_past_a_set_that_could_not_be_handled
+    transmitter = TestTransmitter.new
+    handler = FailingOn.new
+    p = poller_with(transmitter, Processor.new(verifier(transmitter), dedup_store: InMemoryJtiDedupStore.new(100),
+                                                                      options: ProcessorOptions.new(logger: quiet))
+                                          .add_handler(handler), poller_options(max_events: 2))
+    first = queue(transmitter)
+    others = Array.new(10) { queue(transmitter) }
+    handler.jti = first
+
+    assert_equal 11, p.poll_now, "a SET that came back within the poll is counted once"
+    assert_equal others.sort, transmitter.acknowledged_sets.sort, "the SETs behind the failing one were not fetched"
+    assert_equal 1, handler.handled.count(first), "the failing handler was called again within the poll"
+    assert_equal [first, *others].sort, handler.handled.sort
+    # the next poll tries the one left again
+    p.poll_now
+
+    assert_equal 2, handler.handled.count(first)
+  end
+
   def test_reports_invalid_set_to_the_transmitter
     transmitter = TestTransmitter.new
     recorder = Recorder.new
@@ -345,10 +406,12 @@ class PollTest < Minitest::Test
     error = assert_raises(PollError) { p.poll_now }
 
     assert_kind_of Faraday::ConnectionFailed, error.cause
-    assert_match(/connection refused/, error.message)
-    assert_equal "Poll request to #{transmitter.poll_url} failed", error.detail
+    # text of somebody else, an HTTP client for instance, is named by its type and not quoted,
+    # and the endpoint is one the transmitter provides: it is not named at all
+    assert_equal "Poll request failed: Faraday::ConnectionFailed", error.message
+    assert_equal "Poll request failed", error.detail
     assert_equal [false], gauge.polls
-    assert_includes p.last_poll_error, "connection refused"
+    assert_equal "Poll request failed: Faraday::ConnectionFailed", p.last_poll_error
   end
 
   def test_acknowledgements_wait_in_the_store_until_a_request_carried_them
@@ -1043,5 +1106,369 @@ class PollTest < Minitest::Test
     assert_equal 1, recorder.count
     assert_equal [second], transmitter.acknowledged_sets
     assert_includes p.last_poll_error.to_s, first
+  end
+
+  # acknowledgements and reports a store cannot keep
+
+  # An acknowledgement store as a database is one: it fails on a +jti+ its column cannot keep,
+  # an empty one included, which Oracle Database takes for NULL, and on a description with what
+  # PostgreSQL keeps in no text column.
+  class StoreWithAColumnForTheJti < EasySsf::InMemoryPollAckStore
+    def record(issuer, ack)
+      [ack.jti, ack.description].compact.each do |text|
+        raise ArgumentError, "the database does not keep that text" if
+          text.include?("\u0000") || !EasySsf::Unicode.well_formed?(text)
+      end
+      raise ArgumentError, "value too long for type character varying(255)" if ack.jti.length > 255
+      raise ArgumentError, "ORA-01400: cannot insert NULL into the column of the jti" if ack.jti.empty?
+
+      super
+    end
+  end
+
+  def strict_poller(transmitter, recorder, **)
+    poller_with(transmitter, processor(transmitter, recorder),
+                poller_options(ack_store: StoreWithAColumnForTheJti.new, **))
+  end
+
+  def queue_with_jti(transmitter, jti)
+    claims = transmitter.set_claims("CaepSessionRevoked", alice(transmitter))
+    transmitter.queue_set(transmitter.sign_set(claims.merge("jti" => jti)))
+    jti
+  end
+
+  def reported(transmitter)
+    transmitter.reported_errors.to_h { |error| [error.jti, error] }
+  end
+
+  def test_set_with_a_jti_the_ack_store_cannot_keep_is_reported_and_not_delivered_again
+    transmitter = TestTransmitter.new
+    recorder = Recorder.new
+    p = strict_poller(transmitter, recorder)
+    oversized = queue_with_jti(transmitter, "j" * 256)
+    # a SET listed under a key that is not its jti is reported under that key, which is as long
+    # as the transmitter likes
+    oversized_key = "k" * 300
+    transmitter.queue_set_with_jti(oversized_key, transmitter.set("CaepSessionRevoked", alice(transmitter)))
+    fine = queue(transmitter)
+
+    assert_equal 3, p.poll_now
+    assert_equal 1, recorder.count
+    assert_equal [fine], transmitter.acknowledged_sets
+    assert_equal [oversized, oversized_key].sort, reported(transmitter).keys.sort
+    assert_equal ErrorCode::INVALID_REQUEST, reported(transmitter)[oversized].code
+    assert_nil p.last_poll_error
+    assert_equal 0, p.pending_ack_count
+    # nothing is delivered again
+    assert_equal 0, p.poll_now
+  end
+
+  # Changed: the json gem refuses a document with an escaped surrogate that has no pair (RFC
+  # 8259, section 8.2) as a whole and cannot write one either, so the SET cannot be reported
+  # under the key it came with, as the Java and the Python library do. The poller reads the rest
+  # of the response: the other SETs are handled and acknowledged, the one under the key that is
+  # not Unicode is neither handled nor reported and comes again.
+  def test_set_listed_under_a_key_that_is_not_unicode_does_not_keep_the_others_from_being_handled
+    transmitter = TestTransmitter.new
+    recorder = Recorder.new
+    fine = transmitter.set("CaepSessionRevoked", alice(transmitter))
+    fine_jti = EasySsf::Testing.claims_of(fine)["jti"]
+    polls = []
+    client = EasySsf::Testing.client_for(transmitter) do |request|
+      next nil unless request.path.end_with?("/poll")
+
+      polls << JSON.parse(request.body)
+      sets = polls.length == 1 ? %({"\\uD800": "a.b.c", #{fine_jti.to_json}: #{fine.to_json}}) : "{}"
+      [200, { "content-type" => "application/json" }, %({"sets": #{sets}})]
+    end
+    log = StringIO.new
+    p = Poller.new(client, FixedToken.new(ACCESS_TOKEN), EasySsf.fixed_poll_endpoint(transmitter.poll_url),
+                   processor(transmitter, recorder),
+                   options: poller_options(ack_store: StoreWithAColumnForTheJti.new, logger: Logger.new(log)))
+
+    assert_equal 2, p.poll_now, "both SETs were fetched"
+    assert_equal 1, recorder.count
+    assert_equal [fine_jti], polls.last["ack"]
+    refute polls.last.key?("setErrs")
+    assert_includes log.string, "not Unicode"
+    assert_nil p.last_poll_error
+    assert_equal 0, p.pending_ack_count
+  end
+
+  # Ruby only: what the poller reads a refused response with
+  def test_lone_surrogate_escapes_are_replaced_and_pairs_and_escaped_backslashes_are_kept
+    replaced = EasySsf::Unicode.without_lone_surrogates('{"a\\uD800": "\\uD83D\\uDE00 \\\\uD800 \\udc00x"}')
+
+    assert_equal({ "a\uFFFD" => "\u{1F600} \\uD800 \uFFFDx" }, JSON.parse(replaced))
+  end
+
+  def test_report_of_a_set_listed_under_another_jti_does_not_carry_what_a_store_cannot_keep
+    transmitter = TestTransmitter.new
+    recorder = Recorder.new
+    p = strict_poller(transmitter, recorder)
+    # the key is fine, so the report goes to the store, and its description names the jti of the
+    # SET, which holds U+0000. Left out: the SET whose jti is not Unicode, whose payload the
+    # check before the verifier cannot read here, so that its jti is not compared with the key
+    claims = transmitter.set_claims("CaepSessionRevoked", alice(transmitter))
+    transmitter.queue_set_with_jti("listed-1", transmitter.sign_set(claims.merge("jti" => "order-\u0000-1")))
+    fine = queue(transmitter)
+
+    assert_equal 2, p.poll_now
+    assert_equal 1, recorder.count
+    assert_equal [fine], transmitter.acknowledged_sets
+    errors = reported(transmitter)
+
+    assert_equal ["listed-1"], errors.keys
+    assert_equal ErrorCode::INVALID_REQUEST, errors["listed-1"].code
+    assert_includes errors["listed-1"].description, "order-\uFFFD-1"
+    assert_includes errors["listed-1"].description, "listed-1"
+    refute_includes errors["listed-1"].description, "\u0000"
+    assert_nil p.last_poll_error
+    assert_equal 0, p.pending_ack_count
+    assert_equal 0, p.poll_now
+  end
+
+  def test_set_listed_under_an_empty_key_is_reported_and_not_delivered_again
+    transmitter = TestTransmitter.new
+    store = StoreWithAColumnForTheJti.new
+    p = strict_poller(transmitter, Recorder.new, ack_store: store)
+    transmitter.queue_set_with_jti("", "not-a-set")
+
+    assert_equal 1, p.poll_now
+    assert_equal [""], reported(transmitter).keys
+    # Oracle Database takes an empty string for NULL: the store is not asked
+    assert_equal 0, store.size(transmitter.issuer)
+    assert_equal 0, p.poll_now
+  end
+
+  def test_set_with_a_jti_that_holds_nul_is_reported_and_not_delivered_again
+    transmitter = TestTransmitter.new
+    recorder = Recorder.new
+    p = strict_poller(transmitter, recorder)
+    # Unicode, and written as \u0000 in JSON, but PostgreSQL keeps it in no text column
+    nul = queue_with_jti(transmitter, "order-\u0000-1")
+    fine = queue(transmitter)
+
+    assert_equal 2, p.poll_now
+    assert_equal 1, recorder.count
+    assert_equal [fine], transmitter.acknowledged_sets
+    assert_equal [nul], reported(transmitter).keys
+    assert_equal ErrorCode::INVALID_REQUEST, reported(transmitter)[nul].code
+    assert_nil p.last_poll_error
+    assert_equal 0, p.pending_ack_count
+    assert_equal 0, p.poll_now
+  end
+
+  # Makes the transmitter unavailable once it handled a SET, until it is told otherwise.
+  class GoingAway < Recorder
+    attr_writer :stay
+
+    def initialize(transmitter)
+      super()
+      @transmitter = transmitter
+      @stay = false
+    end
+
+    def handle(context)
+      super
+      @transmitter.set_available(false) unless @stay
+    end
+  end
+
+  def test_report_the_poller_keeps_itself_is_not_sent_to_another_endpoint
+    transmitter = TestTransmitter.new
+    other = TestTransmitter.new(host: "other.example")
+    endpoint = KnownEndpoint.new
+    endpoint.url = transmitter.poll_url
+    going_away = GoingAway.new(transmitter)
+    p = Poller.new(EasySsf::Testing.client_for(transmitter, other), FixedToken.new(ACCESS_TOKEN), endpoint,
+                   processor(transmitter, going_away),
+                   options: poller_options(ack_store: StoreWithAColumnForTheJti.new))
+    oversized = queue_with_jti(transmitter, "j" * 256)
+    fine = queue(transmitter)
+    # the SETs are handled, the request that acknowledges them fails
+    assert_raises(PollError) { p.poll_now }
+    assert_equal 2, p.pending_ack_count
+    going_away.stay = true
+
+    # the endpoint changes: what waits for the first transmitter is not for the second one,
+    # neither what is in the store nor what the poller keeps itself
+    endpoint.url = other.poll_url
+
+    assert_equal 0, p.pending_ack_count
+    assert_equal 0, p.poll_now
+    assert_equal 1, other.poll_requests
+    refute other.last_poll_request.key?("ack")
+    refute other.last_poll_request.key?("setErrs")
+    assert_empty other.reported_errors
+
+    # and it still waits for the first one
+    transmitter.set_available(true)
+    endpoint.url = transmitter.poll_url
+
+    assert_equal 2, p.pending_ack_count
+    assert_equal 0, p.poll_now
+    assert_equal [oversized], reported(transmitter).keys
+    assert_equal [fine], transmitter.acknowledged_sets
+    assert_equal 0, p.pending_ack_count
+  end
+
+  def test_reports_the_poller_keeps_itself_are_bounded_for_all_endpoints_together_and_the_one_polled_now_goes_first
+    transmitter = TestTransmitter.new
+    other = TestTransmitter.new(host: "other.example")
+    endpoint = KnownEndpoint.new
+    endpoint.url = transmitter.poll_url
+    going_away = GoingAway.new(transmitter)
+    p = Poller.new(EasySsf::Testing.client_for(transmitter, other), FixedToken.new(ACCESS_TOKEN), endpoint,
+                   processor(transmitter, going_away),
+                   options: poller_options(ack_store: StoreWithAColumnForTheJti.new, max_events: 200))
+    oversized = Array.new(100) { |i| queue_with_jti(transmitter, "#{"j" * 256}#{format("%03d", i)}") }
+    queue(transmitter)
+    assert_raises(PollError) { p.poll_now }
+    # 100 reports the poller keeps itself and an acknowledgement in the store
+    assert_equal 101, p.pending_ack_count
+    going_away.stay = true
+
+    # a SET of the other endpoint whose report the store cannot keep either: it is not issued by
+    # the transmitter the poller verifies for, and it takes the place of the oldest report that
+    # waits for the first endpoint
+    endpoint.url = other.poll_url
+    strange = "s" * 256
+    claims = other.set_claims("CaepSessionRevoked", alice(other))
+    other.queue_set(other.sign_set(claims.merge("jti" => strange)))
+
+    assert_equal 1, p.poll_now
+    assert_equal [strange], reported(other).keys
+
+    # the first endpoint gets the 99 that are left, and delivers the SET whose report made room
+    # again, which is reported then
+    transmitter.set_available(true)
+    endpoint.url = transmitter.poll_url
+
+    assert_equal 100, p.pending_ack_count
+    assert_equal 1, p.poll_now
+    assert_equal oversized.sort, reported(transmitter).keys.sort
+    assert_equal 0, p.poll_now
+  end
+
+  def test_set_with_a_jti_too_long_to_report_is_not_settled_and_does_not_make_a_long_poll_spin
+    transmitter = TestTransmitter.new
+    transmitter.set_long_poll_hold(0.01)
+    p = strict_poller(transmitter, Recorder.new, long_polling_hold: 5, interval: 3600)
+    endless = queue_with_jti(transmitter, "j" * 8193)
+    p.start
+    begin
+      eventually(timeout: 5, what: "the first poll") { transmitter.poll_requests >= 1 }
+      # not reported, so the transmitter returns it at once with every request: the poller waits
+      # its interval instead of asking again right away
+      during(duration: 0.5, what: "no tight loop") { transmitter.poll_requests == 1 }
+
+      refute reported(transmitter).key?(endless)
+      assert_equal 0, p.pending_ack_count
+    ensure
+      p.stop
+    end
+  end
+
+  def test_reports_the_poller_keeps_itself_are_bounded_and_the_rest_is_reported_later
+    transmitter = TestTransmitter.new
+    p = strict_poller(transmitter, Recorder.new, max_events: 200, max_ack_batch: 200)
+    oversized = Array.new(101) { |i| queue_with_jti(transmitter, "#{"j" * 256}#{format("%03d", i)}") }
+    # one response with all of them: 100 reports are kept and sent, the SET beyond is neither
+    # reported nor settled
+    assert_equal 101, p.poll_now
+    assert_equal oversized.first(100).sort, reported(transmitter).keys.sort
+    assert_equal 0, p.pending_ack_count
+    # it comes back with the next poll and is reported then
+    assert_equal 1, p.poll_now
+    assert_equal 101, reported(transmitter).length
+    assert_equal 0, p.poll_now
+  end
+
+  def test_reports_the_poller_keeps_itself_count_for_the_ack_batch_and_go_first
+    transmitter = TestTransmitter.new
+    p = strict_poller(transmitter, Recorder.new, max_ack_batch: 2)
+    first = queue_with_jti(transmitter, "a" * 256)
+    second = queue_with_jti(transmitter, "b" * 256)
+    fine = [queue(transmitter), queue(transmitter)]
+
+    assert_equal 4, p.poll_now
+    # the one request that acknowledges right away carries a batch: the two reports a restart
+    # would lose
+    assert_equal [first, second].sort, transmitter.last_poll_request["setErrs"].keys.sort
+    refute transmitter.last_poll_request.key?("ack")
+    assert_empty transmitter.acknowledged_sets
+    assert_equal 2, p.pending_ack_count
+
+    assert_equal 0, p.poll_now
+    assert_equal fine.sort, transmitter.acknowledged_sets.sort
+    assert_equal 0, p.pending_ack_count
+  end
+
+  def test_stop_sends_the_reports_the_poller_keeps_itself
+    transmitter = TestTransmitter.new
+    p = strict_poller(transmitter, Recorder.new, max_ack_batch: 1, initial_delay: 3600)
+    first = queue_with_jti(transmitter, "a" * 256)
+    second = queue_with_jti(transmitter, "b" * 256)
+    # a poll acknowledges right away with one request, which carries one batch
+    assert_equal 2, p.poll_now
+    assert_equal [first], reported(transmitter).keys
+    assert_equal 1, p.pending_ack_count
+
+    p.start
+    p.stop
+
+    assert_equal [first, second].sort, reported(transmitter).keys.sort
+    assert_equal 0, p.pending_ack_count
+  end
+
+  def test_stop_does_not_flush_while_the_transmitter_asked_to_wait
+    transmitter = TestTransmitter.new
+    recorder = Recorder.new
+    requests = 0
+    # the second poll request is answered with 429, every other one by the transmitter
+    client = EasySsf::Testing.client_for(transmitter) do |request|
+      next nil unless request.path.end_with?("/poll")
+
+      requests += 1
+      requests == 2 ? [429, { "retry-after" => "60" }, ""] : nil
+    end
+    p = Poller.new(client, FixedToken.new(ACCESS_TOKEN), EasySsf.fixed_poll_endpoint(transmitter.poll_url),
+                   processor(transmitter, recorder), options: poller_options(initial_delay: 3600))
+    queue(transmitter)
+    # the SET is handled, and the request that acknowledges it is answered with 429
+    failed = assert_raises(PollError) { p.poll_now }
+
+    assert_includes failed.message, "429"
+    assert_equal [1, 2], [recorder.count, requests]
+    assert_equal 1, p.pending_ack_count
+
+    p.start
+    p.stop
+
+    assert_equal 2, requests, "acknowledged although the transmitter asked to wait"
+    assert_equal 1, p.pending_ack_count
+  end
+
+  def test_failed_poll_names_its_endpoint_without_the_query
+    # a transmitter may put a token into the URL of its poll endpoint: it is not for the log, and
+    # not for what shows the last error of the poller either
+    transmitter = TestTransmitter.new
+    log = StringIO.new
+    logger = Logger.new(log, level: Logger::DEBUG)
+    p = Poller.new(transmitter.client, FixedToken.new(ACCESS_TOKEN),
+                   EasySsf.fixed_poll_endpoint("#{transmitter.poll_url}?token=s3cr3t"),
+                   Processor.new(verifier(transmitter), options: ProcessorOptions.new(logger: logger)),
+                   options: poller_options(logger: logger))
+    transmitter.set_available(false)
+    failed = assert_raises(PollError) { p.poll_now }
+    p.start
+    eventually(what: "the failed poll") { !p.last_poll_error.nil? }
+    p.stop
+
+    [failed.message, p.last_poll_error, log.string].each { |text| refute_includes text, "s3cr3t" }
+    # the endpoint is one the transmitter provides: it is not named at all
+    assert_equal "Poll request failed with status 503", p.last_poll_error
+    refute_includes log.string, "transmitter.example"
   end
 end

@@ -101,11 +101,13 @@ module EasySsf
         failures = []
         @urls.each do |url|
           metadata = fetch(url, sleep || @sleep || Kernel.method(:sleep))
-          log.info { "Resolved SSF transmitter metadata transmitter=#{@issuer} url=#{url}" }
+          log.info { "Resolved SSF transmitter metadata transmitter=#{@issuer} url=#{Uris.for_message(url)}" }
           break @metadata = metadata
         rescue StandardError => e
-          log.debug { "Could not resolve SSF transmitter metadata url=#{url} error=#{e.message}" }
-          failures << "#{url}: #{e.message}"
+          # the words of easyssf, the type of anything else: an HTTP client may quote the URL
+          reason = Uris.reason_of(e)
+          log.debug { "Could not resolve SSF transmitter metadata url=#{Uris.for_message(url)} error=#{reason}" }
+          failures << "#{Uris.for_message(url)}: #{reason}"
         end
         next @metadata unless @metadata.nil?
 
@@ -131,14 +133,15 @@ module EasySsf
       )
       begin
         claims = Claims.parse(body)
-      rescue ArgumentError => e
-        raise InvalidMetadata, "the metadata is not JSON: #{e.message}"
+      rescue ArgumentError
+        # what the parser says quotes what it stumbled over: text of the transmitter
+        raise InvalidMetadata, "the metadata is not JSON"
       end
-      issuer = Claims.string_member(claims, "issuer")
-      if issuer != @issuer
+      if Claims.string_member(claims, "issuer") != @issuer
+        # the issuer the metadata claims is text of somebody else and is not quoted
         raise InvalidMetadata,
-              "SSF transmitter metadata issuer #{issuer.inspect} does not match the configured transmitter issuer " \
-              "#{@issuer.inspect}"
+              "the issuer of the SSF transmitter metadata does not match the configured transmitter issuer " \
+              "#{Uris.for_message(@issuer)}"
       end
       metadata = TransmitterMetadata.new(@issuer, Claims.string_member(claims, "jwks_uri"), claims)
       check_endpoints(metadata)
@@ -160,7 +163,8 @@ module EasySsf
         next if Claims.blank?(url)
 
         @policy.check_endpoint(url, "SSF transmitter metadata #{name}")
-        insecure << "#{name} #{url}" if UriPolicy.insecure?(url) && !UriPolicy.loopback?(url)
+        # by what it is: the URL is one the transmitter provides
+        insecure << name if UriPolicy.insecure?(url) && !UriPolicy.loopback?(url)
       end
       return if insecure.empty? || !@policy.allow_insecure_http || @warned
 

@@ -68,7 +68,8 @@ class TransmitterTest < Minitest::Test
     policy.check_endpoint("http://localhost/jwks", "The JWK Set URL")
     # a policy error is a ValueError as well in Python; here it is an EasySsf::Error with the bare message
     error = assert_raises(EasySsf::Error) { policy.check_endpoint("http://idp.example/jwks", "The JWK Set URL") }
-    assert_equal "The JWK Set URL must use https: http://idp.example/jwks", error.message
+    # an endpoint the transmitter provides may hold a token: the message does not name it
+    assert_equal "The JWK Set URL must use https", error.message
   end
 
   def test_metadata_resolver_checks_issuer_and_metadata_url
@@ -603,7 +604,7 @@ class TransmitterTest < Minitest::Test
     stream = ReceiverStream.new
     client = StreamClient.new(resolver, test.client, authorizer: FixedToken.new(EasySsf::Testing::ACCESS_TOKEN))
     registrar = StreamRegistrar.for_managed_stream(
-      client, stream, StreamConfiguration.poll(events_requested: ["CaepSessionRevoked"])
+      client, stream, StreamRequest.poll(events_requested: ["CaepSessionRevoked"])
     )
     transmitter = Transmitter.new(
       name: "default", issuer: test.issuer, metadata: resolver, stream: stream, registrar: registrar
@@ -796,7 +797,7 @@ class TransmitterTest < Minitest::Test
     client = StreamClient.new(resolver, test.client, authorizer: tokens)
     stream = ReceiverStream.new
     registrar = StreamRegistrar.for_managed_stream(
-      client, stream, StreamConfiguration.poll(events_requested: ["CaepSessionRevoked"]),
+      client, stream, StreamRequest.poll(events_requested: ["CaepSessionRevoked"]),
       logger: Logger.new(File::NULL)
     )
     options = EasySsf.default_poller_options.with(interval: 60, endpoint_retry: 60, logger: Logger.new(File::NULL))
@@ -904,8 +905,8 @@ class TransmitterTest < Minitest::Test
   def test_response_too_large_error_names_the_url_and_the_maximum
     error = ResponseTooLargeError.new("https://transmitter.example/metadata", 100)
 
-    assert_equal "The response of https://transmitter.example/metadata is larger than the 100 bytes accepted",
-                 error.message
+    # a URL of the transmitter may hold a token: at the error, not in its message
+    assert_equal "The response of the transmitter is larger than the 100 bytes accepted", error.message
     assert_equal "https://transmitter.example/metadata", error.url
     assert_equal 100, error.max_size
   end
@@ -1051,6 +1052,7 @@ class TransmitterTest < Minitest::Test
     assert_equal [CLIENT_ID, CLIENT_ID, test.token_url], claims.values_at("iss", "sub", "aud")
     refute_nil claims["jti"]
     assert_equal 60, claims["exp"] - claims["iat"]
+    assert_equal claims["iat"], claims["nbf"], "not valid before it was issued"
     assert_equal CLIENT_ID, requests.last["client_id"]
     refute requests.last.key?("client_secret")
     assert_nil requests.basics[0]
@@ -1478,5 +1480,147 @@ class TransmitterTest < Minitest::Test
     refute EasySsf.revoked?(store, TokenClaims.new(issuer: idp, subject: "alice-of-first.example")),
            "the tenant of the first transmitter revoked the tokens of a user of another issuer"
     assert EasySsf.revoked?(store, TokenClaims.new(issuer: idp, subject: "alice-of-second.example"))
+  end
+
+  # private_key_jwt for a server that finds the key by its certificate (Microsoft Entra ID)
+
+  def refused_with(text, &)
+    assert_includes assert_raises(ArgumentError, &).message, text
+  end
+
+  def test_certificate_of_the_client_assertion_has_to_be_the_one_of_the_key
+    test = TestTransmitter.new
+    receiver = T.new_tls_identity("receiver")
+    other = T.new_tls_identity("other")
+    refused = assert_raises(ArgumentError) do
+      ClientCredentialsTokenProvider.with_private_key_jwt(test.client, test.token_url, CLIENT_ID, receiver.key,
+                                                          certificate: other.certificate)
+    end
+
+    assert_match(/CN=other.*not the one of the private key/, refused.message)
+    # a certificate for a key of another type
+    refused_with("not the one of the private key") do
+      ClientCredentialsTokenProvider.with_private_key_jwt(test.client, test.token_url, CLIENT_ID, T.shared_key.key,
+                                                          certificate: receiver.certificate)
+    end
+  end
+
+  def test_assertion_that_does_not_name_the_certificate_of_the_client_is_refused
+    test = TestTransmitter.new
+    receiver = T.new_tls_identity("receiver")
+    stranger = T.new_tls_identity("stranger")
+    test.require_private_key_jwt(receiver.certificate)
+    quiet = EasySsf.default_client_credentials_options.with(logger: Logger.new(File::NULL))
+    # signed with the right key, but only a kid tells which
+    unavailable(ClientCredentialsTokenProvider.with_private_key_jwt(
+                  test.client, test.token_url, CLIENT_ID, receiver.key, key_id: "receiver", options: quiet
+                ))
+    # a certificate the client has not registered, with its key
+    unavailable(ClientCredentialsTokenProvider.with_private_key_jwt(
+                  test.client, test.token_url, CLIENT_ID, stranger.key, certificate: stranger.certificate,
+                                                                        options: quiet
+                ))
+
+    assert_equal ["The client assertion does not name a certificate of the client in its x5t#S256 header"] * 2,
+                 test.client_authentication_failures
+  end
+
+  def test_private_key_jwt_names_the_certificate_of_its_key_by_its_thumbprint
+    test = TestTransmitter.new
+    receiver = T.new_tls_identity("receiver")
+    stranger = T.new_tls_identity("stranger")
+    test.require_private_key_jwt(stranger, receiver)
+    requests = TokenRequests.new(test)
+    provider = ClientCredentialsTokenProvider.with_private_key_jwt(
+      requests.client, test.token_url, CLIENT_ID, receiver.key,
+      key_id: "key-1", certificate: receiver.certificate,
+      options: EasySsf.default_client_credentials_options.with(logger: Logger.new(File::NULL))
+    )
+
+    assert_equal ACCESS_TOKEN, provider.access_token, test.client_authentication_failures.inspect
+    header, claims = assertion_of(requests.last)
+    # RFC 7515, section 4.1.8: the SHA-256 digest of the DER encoding, base64url
+    thumbprint = [OpenSSL::Digest::SHA256.digest(receiver.certificate_der)].pack("m0").tr("+/", "-_").delete("=")
+
+    assert_equal({ "alg" => "ES256", "typ" => "JWT", "kid" => "key-1", "x5t#S256" => thumbprint }, header)
+    # RFC 7523, section 3: optional, and listed by Microsoft Entra ID
+    assert_equal claims["iat"], claims["nbf"]
+    assert_empty test.client_authentication_failures
+  end
+
+  def certificate_config(test, receiver, certificate_setting)
+    config = EasySsf.default_receiver_config
+    config.transmitter_issuer = test.issuer
+    config.expected_audience = T::AUDIENCE
+    config.delivery_method = "poll"
+    config.poll.endpoint_url = test.poll_url
+    config.oauth2.token_uri = test.token_url
+    config.oauth2.client_id = CLIENT_ID
+    config.oauth2.client_authentication_method = "private-key-jwt"
+    config.oauth2.private_key_jwt.private_key = receiver.key_pem
+    config.oauth2.private_key_jwt.certificate = certificate_setting
+    config
+  end
+
+  def test_receiver_reads_the_certificate_of_its_client_assertion_from_the_configuration
+    test = TestTransmitter.new
+    receiver = T.new_tls_identity("receiver")
+    test.require_private_key_jwt(receiver.certificate)
+    quiet = Logger.new(File::NULL)
+    Dir.mktmpdir do |directory|
+      certificate = File.join(directory, "receiver.crt")
+      File.write(certificate, receiver.certificate_pem)
+      ["file:#{certificate}", certificate, receiver.certificate_pem].each do |setting|
+        built = Receiver.new(certificate_config(test, receiver, setting), http_client: test.client, logger: quiet)
+
+        assert_equal ACCESS_TOKEN, built.transmitters[0].tokens.access_token,
+                     test.client_authentication_failures.inspect
+      end
+      missing = assert_raises(ConfigurationError) do
+        Receiver.new(certificate_config(test, receiver, File.join(directory, "missing.crt")),
+                     http_client: test.client, logger: quiet)
+      end
+
+      assert_includes missing.message, "oauth2.private-key-jwt.certificate: The certificate could not be"
+      not_the_one = assert_raises(ConfigurationError) do
+        Receiver.new(certificate_config(test, receiver, T.new_tls_identity("other").certificate_pem),
+                     http_client: test.client, logger: quiet)
+      end
+
+      assert_includes not_the_one.message, "not the one of the private key"
+    end
+  end
+
+  def test_url_the_policy_refuses_is_named_without_its_query
+    policy = UriPolicy.new
+
+    [
+      -> { policy.check_endpoint("http://idp.example/poll?token=s3cr3t", "the poll endpoint") },
+      -> { policy.check_endpoint("https://idp.example/poll?token=s3cr3t#fragment", "the poll endpoint") },
+      -> { policy.check_endpoint("https://user:s3cr3t@/poll", "the poll endpoint") },
+      -> { policy.check_endpoint("https://user:s3cr3t@idp.example/poll", "the poll endpoint") },
+      -> { policy.check_issuer("https://idp.example?token=s3cr3t") },
+      -> { policy.check_issuer("https://user:s3cr3t@idp.example") },
+      -> { policy.check_redirect("https://evil.example/poll?token=s3cr3t", "https://idp.example/poll?token=s3cr3t") }
+    ].each do |refused|
+      refute_includes assert_raises(UriPolicyError, &refused).message, "s3cr3t"
+    end
+  end
+
+  def test_failed_token_request_names_the_token_endpoint_without_its_query
+    transmitter = TestTransmitter.new
+    transmitter.set_available(false)
+    provider = ClientCredentialsTokenProvider.new(transmitter.client, "#{transmitter.token_url}?tenant=s3cr3t",
+                                                  CLIENT_ID, CLIENT_SECRET)
+    failed = unavailable(provider)
+
+    refute_includes failed.message, "s3cr3t"
+    assert_includes failed.message, "#{transmitter.token_url} (the rest of the URL is left out)"
+  end
+
+  def test_error_of_the_http_client_is_quoted_without_the_secrets_of_the_url_it_names
+    cause = IOError.new("GET https://idp.example/.well-known/ssf-configuration?key=s3cr3t failed")
+
+    refute_includes TransmitterUnavailableError.new("could not resolve the metadata", cause: cause).message, "s3cr3t"
   end
 end

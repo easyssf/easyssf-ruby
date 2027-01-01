@@ -13,7 +13,13 @@ module EasySsf
   #
   # Session events (by default CAEP session-revoked) terminate the session named by the event, or
   # all sessions of its user if it names no session. User events (by default CAEP
-  # credential-change) always terminate all sessions of the user.
+  # credential-change) terminate the session the event names, if any, by itself, and then all
+  # sessions of the user: the session is ended whether or not the terminator finds the user of
+  # the event in it, and it is all there is to end for an event that names no user. The
+  # terminator is called twice for such an event. An event type of both lists is a user event.
+  # Reauthentication events make the user of the session log in again without ending it, where
+  # the terminator responds to +require_authentication+ (a SessionReauthenticator), and end it
+  # otherwise. Logged events are logged with their subject and change nothing.
   #
   # Only sessions of users of the issuers the transmitter is responsible for are terminated
   # (EventContext#subject_issuers): an event whose subject names another issuer is ignored, and
@@ -25,33 +31,49 @@ module EasySsf
     attr_reader :session_event_types
     # The event type URIs that terminate all sessions of the user they name.
     attr_reader :user_event_types
+    # The event type URIs that make the user of a session log in again.
+    attr_reader :reauthentication_event_types
+    # The event type URIs that are only logged.
+    attr_reader :logged_event_types
 
     # +terminator+ is the SessionTerminator of the application, or a callable (see
     # EasySsf.as_session_terminator). +session_event_types+ are the event types (alias or URI)
     # that terminate the session they name: DEFAULT_SESSION_EVENT_TYPES if +nil+, none if empty.
     # +user_event_types+ are the event types (alias or URI) that terminate all sessions of the
-    # user: DEFAULT_SESSION_TERMINATION_USER_EVENT_TYPES if +nil+, none if empty. +logger+ is
-    # EasySsf.logger by default.
-    def initialize(terminator, session_event_types: nil, user_event_types: nil, logger: nil)
+    # user: DEFAULT_SESSION_TERMINATION_USER_EVENT_TYPES if +nil+, none if empty.
+    # +reauthentication_event_types+ are the event types (alias or URI) that make the user of the
+    # session their subject names log in again, or of all sessions of its user if it names none,
+    # without ending the sessions; none by default. +logged_event_types+ are the event types
+    # (alias or URI) that are logged with their subject and change nothing, to see what a
+    # transmitter sends before acting on it; none by default. +logger+ is EasySsf.logger by
+    # default.
+    def initialize(terminator, session_event_types: nil, user_event_types: nil,
+                   reauthentication_event_types: [], logged_event_types: [], logger: nil)
       @terminator = EasySsf.as_session_terminator(terminator)
       @session_event_types =
         EasySsf.resolve_event_types(session_event_types.nil? ? DEFAULT_SESSION_EVENT_TYPES : session_event_types)
       @user_event_types = EasySsf.resolve_event_types(
         user_event_types.nil? ? DEFAULT_SESSION_TERMINATION_USER_EVENT_TYPES : user_event_types
       )
+      @reauthentication_event_types = EasySsf.resolve_event_types(reauthentication_event_types)
+      @logged_event_types = EasySsf.resolve_event_types(logged_event_types)
       @logger = logger
     end
 
     # Terminates the sessions of the subjects of the session and user events of the SET.
     def handle(context)
       @session_event_types.each do |event_type|
-        terminate(context, event_type, context.subject_for(event_type)) if context.has_event?(event_type)
-      end
-      @user_event_types.each do |event_type|
-        next unless context.has_event?(event_type)
+        # an event type of both lists ends the session it names and the sessions of the user,
+        # both below
+        next if @user_event_types.include?(event_type) || !context.has_event?(event_type)
 
-        terminate(context, event_type, context.subject_for(event_type).without_session)
+        apply(context, event_type, context.subject_for(event_type), false)
       end
+      @user_event_types.each { |event_type| log_out(context, event_type) if context.has_event?(event_type) }
+      @reauthentication_event_types.each do |event_type|
+        apply(context, event_type, context.subject_for(event_type), true) if context.has_event?(event_type)
+      end
+      @logged_event_types.each { |event_type| log_event(context, event_type) if context.has_event?(event_type) }
       nil
     end
 
@@ -65,7 +87,24 @@ module EasySsf
       @logger || EasySsf.logger
     end
 
-    def terminate(context, event_type, subject)
+    # Ends the session a user event names and the sessions of its user.
+    def log_out(context, event_type)
+      subject = context.subject_for(event_type)
+      # the session the event names first, by itself: it is ended whether or not the receiver
+      # finds the user of the event in it, and it is all there is to end for an event that names
+      # no user
+      apply(context, event_type, subject, false) unless subject.session.nil?
+      apply(context, event_type, subject.without_session, false) if subject.has_user? || subject.session.nil?
+    end
+
+    def log_event(context, event_type)
+      log.info do
+        "event logged, no session was ended event=#{EventTypes.alias_of(event_type)} " \
+          "jti=#{context.event_token.jti} subject=#{EasySsf.describe_subject(context.subject_for(event_type))}"
+      end
+    end
+
+    def apply(context, event_type, subject, reauthenticate)
       event = EventTypes.alias_of(event_type)
       if subject.empty?
         log.warn do
@@ -82,6 +121,14 @@ module EasySsf
           "event names a subject of an issuer the transmitter is not responsible for, no sessions were " \
             "terminated event=#{event} jti=#{context.event_token.jti} issuer=#{issuer} " \
             "transmitter=#{context.event_token.issuer}"
+        end
+        return
+      end
+      if reauthenticate && @terminator.respond_to?(:require_authentication)
+        sessions = @terminator.require_authentication(subject, context.subject_issuers)
+        log.info do
+          "session(s) have to log in again event=#{event} sessions=#{sessions} " \
+            "subject=#{EasySsf.describe_subject(subject)}"
         end
         return
       end

@@ -67,11 +67,25 @@ module EasySsf
     # curve P-384. +key_id+ is the +kid+ header of the assertion, by which an authorization server
     # picks the key from the JWK Set of the client; +nil+ sends none.
     #
-    # Raises ArgumentError for an empty client id, a key that is not a private RSA or EC key, and
-    # an algorithm that does not fit the key.
-    def self.with_private_key_jwt(client, token_url, client_id, private_key, key_id: nil, options: nil)
+    # +certificate+ is the certificate of the private key (an OpenSSL::X509::Certificate), for an
+    # authorization server that finds the key of the client by its certificate, Microsoft Entra
+    # ID for instance: the assertion then names it in its <tt>x5t#S256</tt> header, the SHA-256
+    # thumbprint of its DER encoding (RFC 7515, section 4.1.8), next to the +kid+ if one is set.
+    # Entra looks for the thumbprint and not for a +kid+; with the algorithm +PS256+ that is what
+    # it documents for its certificate credentials. Not yet tried against an Entra tenant.
+    #
+    # The assertion has the +typ+ header +JWT+ and the claim +nbf+, the time it was issued at.
+    # Both are optional in RFC 7523 and listed by Microsoft Entra ID; an authorization server
+    # that validates +nbf+ and whose clock is behind the receiver's by more than it tolerates
+    # refuses the assertion as not yet valid.
+    #
+    # Raises ArgumentError for an empty client id, a key that is not a private RSA or EC key, an
+    # algorithm that does not fit the key, and a certificate that is not the one of the private
+    # key.
+    def self.with_private_key_jwt(client, token_url, client_id, private_key, key_id: nil, certificate: nil,
+                                  options: nil)
       options ||= EasySsf.default_client_credentials_options
-      signer = ClientAssertionSigner.new(client_id, private_key, key_id: key_id,
+      signer = ClientAssertionSigner.new(client_id, private_key, key_id: key_id, certificate: certificate,
                                                                  algorithm: options.client_assertion_algorithm)
       if signer.algorithm == "ES256"
         # draft-jones-jose-update-alg-recommendations-00, section 3.1: deprecated
@@ -198,31 +212,33 @@ module EasySsf
       @assertion_signer.sign(audience, @options.clock.call)
     rescue StandardError => e
       raise TransmitterUnavailableError.new(
-        "could not sign the client assertion for the token endpoint #{@token_url}", cause: e
+        "could not sign the client assertion for the token endpoint #{Uris.for_message(@token_url)}", cause: e
       )
     end
 
     def provided_client_assertion
       if @assertions.nil?
-        raise TransmitterUnavailableError, "there is no client assertion provider for the token endpoint #{@token_url}"
+        raise TransmitterUnavailableError,
+              "there is no client assertion provider for the token endpoint #{Uris.for_message(@token_url)}"
       end
 
       begin
         assertion = @assertions.client_assertion
       rescue StandardError => e
         raise TransmitterUnavailableError.new(
-          "could not obtain the client assertion for the token endpoint #{@token_url}", cause: e
+          "could not obtain the client assertion for the token endpoint #{Uris.for_message(@token_url)}", cause: e
         )
       end
       unless assertion.is_a?(String) && !Claims.blank?(assertion)
-        raise TransmitterUnavailableError, "there is no client assertion for the token endpoint #{@token_url}"
+        raise TransmitterUnavailableError,
+              "there is no client assertion for the token endpoint #{Uris.for_message(@token_url)}"
       end
 
       assertion.strip
     end
 
     def post_form(form, headers)
-      failure = "could not obtain an access token for the SSF transmitter from #{@token_url}"
+      failure = "could not obtain an access token for the SSF transmitter from #{Uris.for_message(@token_url)}"
       begin
         response = EasySsf.send_request(
           @client, "POST", @token_url,
@@ -247,7 +263,7 @@ module EasySsf
     def token_of(body)
       token = body["access_token"]
       unless token.is_a?(String) && !Claims.blank?(token)
-        raise TransmitterUnavailableError, "the token response of #{@token_url} has no access_token"
+        raise TransmitterUnavailableError, "the token response of #{Uris.for_message(@token_url)} has no access_token"
       end
 
       expires_in = Claims.as_int(body["expires_in"])

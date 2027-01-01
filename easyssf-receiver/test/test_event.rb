@@ -295,7 +295,8 @@ class EventTest < Minitest::Test
     cause = IOError.new("refused")
     error = EasySsf::TransmitterUnavailableError.new("could not fetch the keys", cause: cause)
 
-    assert_equal "could not fetch the keys: refused", error.message
+    # text of somebody else, an HTTP client for instance, is named by its type and not quoted
+    assert_equal "could not fetch the keys: IOError", error.message
     assert_same cause, error.cause
     assert_equal "could not fetch the keys",
                  EasySsf::TransmitterUnavailableError.new("could not fetch the keys").message
@@ -314,7 +315,8 @@ class EventTest < Minitest::Test
     assert_equal "Recording", error.handler
     assert_same cause, error.cause
     assert_equal 2, error.failed
-    assert_equal "2 handler(s) failed for the SET, the first (Recording) with: boom", error.message
+    # by its type: what a handler raises may quote what it called
+    assert_equal "2 handler(s) failed for the SET, the first (Recording) with: RuntimeError", error.message
     assert_equal 1, EasySsf::HandlingError.new("h", cause).failed
   end
 
@@ -323,7 +325,7 @@ class EventTest < Minitest::Test
     error = EasySsf::StoreError.new(cause)
 
     assert_same cause, error.cause
-    assert_equal "the dedup store failed: disk full", error.message
+    assert_equal "the dedup store failed: IOError", error.message
   end
 
   def test_configuration_error_lists_the_failures
@@ -356,5 +358,108 @@ class EventTest < Minitest::Test
     refute own.subject_issuer?(idp)
     refute own.subject_issuer?("")
     refute own.subject_issuer?(nil)
+  end
+
+  VENDOR = "https://schemas.example.org/event-type/widget-replaced"
+  EventTypes = EasySsf::EventTypes
+
+  def test_events_are_of_the_type_of_their_family
+    c = context(
+      set_with(
+        { EventTypes::CAEP_SESSION_REVOKED => { "initiating_entity" => "admin" },
+          EventTypes::RISC_ACCOUNT_DISABLED => { "reason" => "hijacking" },
+          EventTypes::SSF_STREAM_VERIFICATION => { "state" => "abc" },
+          VENDOR => { "widget" => "w-1", "initiating_entity" => "robot" } }
+      )
+    )
+    events = c.events
+
+    assert_equal [EventTypes::CAEP_SESSION_REVOKED, EventTypes::RISC_ACCOUNT_DISABLED,
+                  EventTypes::SSF_STREAM_VERIFICATION, VENDOR], events.map(&:event_type)
+    assert_kind_of EasySsf::Caep::Event, events[0]
+    assert_kind_of EasySsf::Risc::Event, events[1]
+    assert_kind_of EasySsf::StreamEvent, events[2]
+    # an event type without a model is still an event
+    assert_kind_of EasySsf::GenericEvent, events[3]
+    assert_equal "w-1", events[3].payload["widget"]
+    assert(events.all?(EasySsf::Event))
+    # what all have in common; no alias is nil here, "" in Python
+    assert_equal ["CaepSessionRevoked", "RiscAccountDisabled", "SsfStreamVerification", nil], events.map(&:alias_name)
+    assert_same EasySsf::InitiatingEntity::ADMIN, events[0].initiator
+    assert_nil events[1].initiator
+    assert_nil events[3].initiator, "a transmitter may send what CAEP does not define"
+
+    session_revoked = c.events(EasySsf::Caep::Event)
+
+    assert_equal ["admin"], session_revoked.map(&:initiating_entity)
+    verification = c.events(EasySsf::StreamEvent)
+
+    assert_equal 1, verification.length
+    assert_predicate verification.first, :verification?
+    assert_equal "abc", verification.first.state
+    assert_equal 1, c.events(EasySsf::GenericEvent).length
+    assert_equal 4, c.events(EasySsf::Event).length
+    assert_empty context(set_with({ VENDOR => {} })).events(EasySsf::Caep::Event)
+  end
+
+  def test_stream_events_are_made_and_read
+    assert_equal({ "state" => "s" }, EasySsf::StreamEvent.verification("s").payload)
+    assert_empty EasySsf::StreamEvent.verification.payload
+    updated = EasySsf::StreamEvent.updated("paused", "maintenance")
+
+    assert_predicate updated, :updated?
+    assert_equal %w[paused maintenance], [updated.status, updated.reason]
+    assert_equal({ "status" => "enabled" }, EasySsf::StreamEvent.updated("enabled").payload)
+    refused = assert_raises(ArgumentError) { EasySsf::StreamEvent.new(EventTypes::CAEP_SESSION_REVOKED) }
+
+    assert_includes refused.message, "verification or the stream updated"
+    assert_equal EventTypes::CAEP_SESSION_REVOKED, EasySsf::GenericEvent.of("CaepSessionRevoked").event_type
+    assert_includes assert_raises(ArgumentError) { EasySsf::GenericEvent.new(" ") }.message, "empty"
+  end
+
+  def on_caep(event, context)
+    (@handled ||= []) << "#{event.alias_name} of #{context.idempotency_key}"
+  end
+
+  # Changed: there is no worker thread for a sync function here, every handler is called on the
+  # thread that processes the SET.
+  def test_typed_handler_is_called_for_every_event_of_its_type_and_for_no_other
+    @handled = []
+    handler = EasySsf.for_events(EasySsf::Caep::Event, method(:on_caep))
+    events = { EventTypes::CAEP_SESSION_REVOKED => {}, EventTypes::CAEP_CREDENTIAL_CHANGE => {},
+               EventTypes::RISC_ACCOUNT_DISABLED => {} }
+    handler.handle(context(set_with(events)))
+
+    assert_equal ["CaepSessionRevoked of https://t.example::1", "CaepCredentialChange of https://t.example::1"],
+                 @handled
+    @handled.clear
+    handler.handle(context(set_with({ EventTypes::RISC_ACCOUNT_DISABLED => {} })))
+
+    assert_empty @handled
+    assert_includes EasySsf.handler_name(handler), "Caep::Event"
+    assert_includes EasySsf.handler_name(handler), "on_caep"
+
+    # a block is a handler as well
+    seen = []
+    EasySsf.for_events(EasySsf::Risc::Event) { |event, _| seen << event.event_type }.handle(context(set_with(events)))
+
+    assert_equal [EventTypes::RISC_ACCOUNT_DISABLED], seen
+  end
+
+  # An event class of the application.
+  OrderShipped = Class.new
+
+  def test_typed_handler_for_events_the_receiver_does_not_make_is_refused
+    nothing = ->(_event, _context) {}
+    [OrderShipped, String, EasySsf::EventContext, "Caep::Event"].each do |kind|
+      refused = assert_raises(ArgumentError, kind.inspect) { EasySsf.for_events(kind, nothing) }
+
+      assert_includes refused.message, "makes no events of the type"
+    end
+    # the classes the receiver makes, what they inherit, and the module for all of them
+    [EasySsf::Caep::Event, EasySsf::Risc::Event, EasySsf::Scim::Event, EasySsf::StreamEvent, EasySsf::GenericEvent,
+     EasySsf::Event, Object].each do |kind|
+      refute_nil EasySsf.for_events(kind, nothing)
+    end
   end
 end

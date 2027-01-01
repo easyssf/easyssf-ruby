@@ -92,14 +92,14 @@ module EasySsf
         rescue TransmitterUnavailableError
           raise
         rescue StandardError => e
-          raise TransmitterUnavailableError.new("could not retrieve the keys to verify the SET from #{url}", cause: e)
+          # the JWK Set URL is one the transmitter provides and may hold a token: not named
+          raise TransmitterUnavailableError.new("could not retrieve the keys to verify the SET", cause: e)
         end
         begin
           keys = EasySsf.parse_jwk_set(body)
-        rescue ArgumentError => e
-          raise TransmitterUnavailableError.new(
-            "the JWK Set endpoint #{url} did not answer with a JWK Set", cause: e
-          )
+        rescue ArgumentError
+          # what the parser says quotes what it stumbled over: text of the transmitter
+          raise TransmitterUnavailableError, "the JWK Set endpoint of the transmitter did not answer with a JWK Set"
         end
         @fetched_at = @clock.call
         @keys = keys
@@ -128,7 +128,7 @@ module EasySsf
       )
       unless response.successful?
         raise TransmitterUnavailableError,
-              "could not retrieve the keys from #{url}: the transmitter answered with status #{response.status}"
+              "could not retrieve the keys: the transmitter answered with status #{response.status}"
       end
 
       response.body

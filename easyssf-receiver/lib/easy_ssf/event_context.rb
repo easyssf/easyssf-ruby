@@ -31,7 +31,20 @@ module EasySsf
         issuers << issuer unless Claims.blank?(issuer) || issuers.include?(issuer)
       end
       @subject_issuers = issuers.freeze
+      @events = EasySsf.events_of(token).freeze
       freeze
+    end
+
+    # The events of the SET, each as the type of its family: Caep::Event, Risc::Event,
+    # Scim::Event, StreamEvent for the events about the stream itself, and GenericEvent for an
+    # event type that has no model here. An event knows its type, alias and payload (Event), and
+    # has the accessors of its family; its subject is subject_for of its type. In the order of
+    # the SET, which is one event in most cases.
+    #
+    # With +kind+, the events that are of that class only: <tt>context.events(Caep::Event)</tt>
+    # for the CAEP events, empty if there is none.
+    def events(kind = nil)
+      kind.nil? ? @events.dup : @events.grep(kind)
     end
 
     # Whether +issuer+ is one of the #subject_issuers.

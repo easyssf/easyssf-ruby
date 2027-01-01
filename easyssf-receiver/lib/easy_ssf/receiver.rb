@@ -28,9 +28,15 @@ require_relative "event_context"
 require_relative "handler"
 require_relative "handler_func"
 require_relative "for_event_handler"
+require_relative "typed_event_handler"
+require_relative "unknown_event_type_error"
+require_relative "event_action"
+require_relative "event_action_handler"
+require_relative "logging_event_action"
 require_relative "jti_claim_state"
 require_relative "jti_claim"
 require_relative "jti_dedup_store"
+require_relative "storable_issuer_checker"
 require_relative "in_memory_jti_dedup_store"
 require_relative "set_outcome"
 require_relative "metrics"
@@ -87,11 +93,14 @@ require_relative "jwk_set"
 require_relative "jwk_set_source"
 require_relative "static_jwk_set"
 require_relative "http_jwk_set_source"
+require_relative "set_policy"
+require_relative "max_age_policy"
 require_relative "verifier"
 require_relative "knows_issuer"
 require_relative "verifier_options"
 require_relative "jwt_verifier"
 require_relative "issuer_routing_verifier"
+require_relative "policy_verifier"
 require_relative "processing_outcome"
 require_relative "processing_result"
 require_relative "processor_options"
@@ -111,6 +120,7 @@ require_relative "poll_ack_store"
 require_relative "in_memory_poll_ack_store"
 require_relative "poll_endpoint"
 require_relative "poller_options"
+require_relative "internal/unstored_acks"
 require_relative "poll_error"
 require_relative "poller"
 require_relative "token_claims"
@@ -118,6 +128,7 @@ require_relative "token_revocation_store"
 require_relative "in_memory_token_revocation_store"
 require_relative "token_revocation_handler"
 require_relative "session_terminator"
+require_relative "session_reauthenticator"
 require_relative "session_terminator_func"
 require_relative "session_termination_handler"
 require_relative "caep_handler"
@@ -249,6 +260,15 @@ module EasySsf
     #                             assembled, for example the +keys+ of the one named +okta+:
     #                             callables that are given the Transmitter, every one, the default
     #                             one included; Transmitter#name tells which.
+    # +event_actions+:: the actions of the application, each an EventAction, by the names
+    #                   <tt>easyssf.receiver.event-actions</tt> maps event types to; one with the
+    #                   name of an action of the receiver (+log+, +terminate-session+, ...)
+    #                   replaces it.
+    # +policies+:: what the application demands of a verified SET, of every transmitter, each a
+    #              SetPolicy, asked after the policy of the configuration
+    #              (<tt>set-validation.max-age</tt> and <tt>event-max-age</tt>). They hold for the
+    #              verifier a transmitter has in the end, also one a customizer put in
+    #              (EasySsf.apply_policies).
     # +logger+:: where the receiver logs; EasySsf.logger by default.
     #
     # Raises ReceiverDisabledError if +enabled+ is +false+, and ConfigurationError if the
@@ -256,17 +276,19 @@ module EasySsf
     # after the customizers ran.
     def initialize(config, handlers: [], http_client: nil, clock: nil, metrics: nil, dedup_store: nil,
                    revocation_store: nil, poll_ack_store: nil, session_terminator: nil,
-                   client_assertion_provider: nil, transmitter_customizers: [], logger: nil)
+                   client_assertion_provider: nil, transmitter_customizers: [], policies: [],
+                   event_actions: [], logger: nil)
       raise ReceiverDisabledError unless config.enabled
 
       config.validate
-      # the aliases take effect only now, after the whole configuration passed: validate itself
-      # changes nothing
-      config.event_aliases.each do |name, uri|
-        EventTypes.register_alias(name, uri)
-      rescue ArgumentError => e
-        raise ConfigurationError, ["#{CONFIGURATION_SECTION}.event-aliases.#{name}: #{e.message}"]
+      # the families and aliases take effect only now, after the whole configuration passed:
+      # validate itself changes nothing
+      begin
+        config.settings.apply
+      rescue SettingsError => e
+        raise ConfigurationError, ["#{CONFIGURATION_SECTION}.#{e.setting}.#{e.name}: #{e.message}"]
       end
+      @policies = Array(policies).dup.freeze
       @config = config
       @logger = logger.nil? ? EasySsf.logger : logger
       @clock = clock.nil? ? SYSTEM_CLOCK : clock
@@ -294,7 +316,7 @@ module EasySsf
       # after the processor, as their pollers need it, and before anything runs, so the routing
       # verifier is bound once they are
       routing = Internal::LateBoundVerifier.new
-      @processor = build_processor(routing, session_terminator, handlers)
+      @processor = build_processor(routing, session_terminator, Array(event_actions), handlers)
       routing.verifier = IssuerRoutingVerifier.new(build_transmitters(Array(transmitter_customizers)))
       @transmitters.freeze
       @by_issuer.freeze
@@ -485,10 +507,9 @@ module EasySsf
       @http_client = http_client
     end
 
-    def build_processor(verifier, session_terminator, handlers)
+    def build_processor(verifier, session_terminator, event_actions, handlers)
       dedup = @config.dedup
       revocation = @config.revocation
-      termination = @config.session_termination
       processor = Processor.new(
         verifier, dedup_store: @jti_dedup_store,
                   options: ProcessorOptions.new(
@@ -508,15 +529,61 @@ module EasySsf
           )
         )
       end
-      if termination.enabled && !session_terminator.nil?
+      add_event_action_handlers(processor, session_terminator, event_actions)
+      processor.add_handler(*Array(handlers))
+    end
+
+    # Adds the handlers that do what +event-actions+ maps the event types to: the one for the
+    # sessions, where the application gave a terminator, and the one for the actions of the
+    # application and +log+.
+    def add_event_action_handlers(processor, session_terminator, event_actions)
+      section = "#{CONFIGURATION_SECTION}.event-actions"
+      begin
+        by_event_type = @config.resolved_event_actions
+      rescue UnknownEventTypeError => e
+        raise ConfigurationError, ["#{section}.#{e.event_type}: #{e.message}"]
+      end
+      by_name = event_actions.each_with_object({}) { |action, named| named[action.name] ||= action }
+      known = (by_name.keys + EventAction::SESSION_ACTIONS + [EventAction::LOG]).uniq.sort
+      by_name[EventAction::LOG] ||= LoggingEventAction.new(logger: @logger)
+      # an action of the application under the name of one for sessions replaces it
+      event_types_of = lambda do |name|
+        by_name.key?(name) ? [] : by_event_type.filter_map { |event_type, action| event_type if action == name }
+      end
+
+      ends_sessions = @config.session_termination.enabled && !session_terminator.nil?
+      if ends_sessions
         processor.add_handler(
           SessionTerminationHandler.new(
-            session_terminator, session_event_types: Internal.non_empty(termination.session_event_types),
-                                user_event_types: Internal.non_empty(termination.user_event_types), logger: @logger
+            session_terminator, session_event_types: event_types_of.call(EventAction::TERMINATE_SESSION),
+                                user_event_types: event_types_of.call(EventAction::LOGOUT_USER),
+                                reauthentication_event_types: event_types_of.call(EventAction::REQUIRE_AUTHENTICATION),
+                                logger: @logger
           )
         )
       end
-      processor.add_handler(*Array(handlers))
+      mapped = {}
+      defaults = DEFAULT_EVENT_ACTIONS.transform_keys { |event_type| EventTypes.resolve(event_type) }
+      by_event_type.each do |event_type, name|
+        if by_name.key?(name)
+          mapped[event_type] = by_name[name]
+        elsif !known.include?(name)
+          raise ConfigurationError, [
+            "#{section}.#{EventTypes.alias_of(event_type)}: There is no action '#{name}'. Known are " \
+            "#{known.join(", ")}; an application adds one with Receiver.new(event_actions: ...)"
+          ]
+        elsif !ends_sessions && defaults[event_type] != name
+          # not for the defaults, which every application has: for what the configuration says
+          # itself
+          @logger.warn do
+            "#{section} maps #{EventTypes.alias_of(event_type)} to '#{name}', which is an action for the " \
+              "sessions of an application that gave the receiver a session terminator: there is none here, so " \
+              "the action is not applied. What other handlers do with the event is not changed by this. Map it " \
+              "to 'log', to an action of the application, or to 'ignore'"
+          end
+        end
+      end
+      processor.add_handler(EventActionHandler.new(mapped)) unless mapped.empty?
     end
 
     # Builds the transmitters into @transmitters and @by_issuer and returns the verifier of each
@@ -537,6 +604,12 @@ module EasySsf
         if transmitter.verifier.nil?
           raise ConfigurationError, ["#{section}: the transmitter #{transmitter.name} has no verifier"]
         end
+
+        # what the configuration and the application demand holds for the verifier the
+        # transmitter has in the end, whoever made it
+        transmitter.verifier = EasySsf.apply_policies(
+          transmitter.verifier, Internal.max_age_policies(all[name], @clock) + @policies
+        )
 
         @transmitters << transmitter
         @by_issuer[transmitter.issuer] = transmitter
@@ -562,8 +635,26 @@ module EasySsf
       @by_issuer[issuer]&.push_authorization_header
     end
 
+    # Asks the stores that cannot keep every issuer about the issuer of every transmitter
+    # (StorableIssuerChecker): better said when the receiver starts than with the first SET.
+    def require_storable_issuers
+      failures = []
+      [@jti_dedup_store, @poll_ack_store].each do |store|
+        next unless store.respond_to?(:require_storable_issuer)
+
+        @transmitters.each do |transmitter|
+          store.require_storable_issuer(transmitter.issuer)
+        rescue StandardError => e
+          # by its name: the message of a store does not quote the issuer either
+          failures << "#{CONFIGURATION_SECTION}, transmitter '#{transmitter.name}': #{e.message}"
+        end
+      end
+      raise ConfigurationError, failures unless failures.empty?
+    end
+
     # with the lifecycle lock held
     def start_transmitters
+      require_storable_issuers
       started = []
       begin
         @transmitters.each do |transmitter|
@@ -585,7 +676,8 @@ module EasySsf
         transmitter.stop
       rescue StandardError => e # the failure of the start is the one to raise
         @logger.warn do
-          "Could not stop the transmitter #{transmitter} after the receiver failed to start: #{e.message} " \
+          "Could not stop the transmitter #{transmitter} after the receiver failed to start: " \
+            "#{Uris.reason_of(e)} " \
             "transmitter=#{transmitter.issuer}"
         end
       end
@@ -601,7 +693,7 @@ module EasySsf
         transmitter.stop
       rescue StandardError => e
         @logger.error do
-          "Could not stop the transmitter #{transmitter}: #{e.class.name}: #{e.message} " \
+          "Could not stop the transmitter #{transmitter}: #{Uris.reason_of(e)} " \
             "transmitter=#{transmitter.issuer}"
         end
         failure ||= e
@@ -616,10 +708,27 @@ module EasySsf
       @owned_clients.reverse_each do |client|
         client.close
       rescue StandardError => e # every connection is closed, the first failure is raised
-        @logger.error { "Could not close the HTTP client of the receiver: #{e.class.name}: #{e.message}" }
+        @logger.error { "Could not close the HTTP client of the receiver: #{Uris.reason_of(e)}" }
         failure ||= e
       end
       raise failure unless failure.nil?
     end
   end
+
+  # Helpers of the receiver, not API.
+  module Internal
+    # The policy for the age of a SET the configuration of a transmitter asks for, none if it
+    # limits nothing. Made anew it is equal to the one made before, which is how a verifier is
+    # not given it twice.
+    def self.max_age_policies(config, clock)
+      validation = config.set_validation
+      policy = MaxAgePolicy.of_names(
+        validation.max_age.positive? ? validation.max_age : nil, validation.event_max_age, clock: clock
+      )
+      policy.empty? ? [] : [policy]
+    end
+  end
 end
+
+# where the exceptions of the library are made, see EasySsf::Uris.reason_of
+EasySsf::Uris.library_root(__dir__)

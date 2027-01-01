@@ -231,6 +231,335 @@ class ReceiverTest < Minitest::Test
     assert_equal 202, receiver.push_handler.handle("Bearer custom", encoded_set).status, "custom header"
   end
 
+  # A verifier of an application around the one of the receiver.
+  class Wrapping
+    include EasySsf::Verifier
+
+    def initialize(inner)
+      @inner = inner
+    end
+
+    def verify(encoded_set)
+      @inner.verify(encoded_set)
+    end
+  end
+
+  def test_set_older_than_the_configuration_allows_is_refused_whoever_made_the_verifier
+    transmitter = TestTransmitter.new
+    claims = transmitter.set_claims("CaepSessionRevoked", alice(transmitter))
+    hour_old = transmitter.sign_set(claims.merge("iat" => Time.now.to_i - 3600, "jti" => "old"))
+    fresh = transmitter.sign_set(claims)
+
+    # any age by default
+    any_age = receiver(push_config(transmitter), http_client: transmitter.client)
+
+    assert_equal 202, any_age.push_handler.handle(SECRET, hour_old).status
+
+    config = push_config(transmitter)
+    config.set_validation.event_max_age = { "caep" => 30 * 60 }
+    limited = receiver(config, http_client: transmitter.client)
+
+    assert_equal 400, limited.push_handler.handle(SECRET, hour_old).status
+    assert_equal 202, limited.push_handler.handle(SECRET, fresh).status
+    verifier = limited.transmitters[0].verifier
+
+    assert_kind_of JwtVerifier, verifier
+    assert_equal 1, verifier.policies.length, "the policy was added a second time"
+
+    # a verifier a customizer made of other options has no age limit: it is given the one of the
+    # configuration, and the policy of the application
+    asked = []
+    application = ->(token) { asked << token.jti }
+    replace_verifier = lambda do |built|
+      built.verifier = JwtVerifier.new(built.issuer, built.keys, EasySsf.default_verifier_options.with(policies: []))
+    end
+    replaced = receiver(config, http_client: transmitter.client, transmitter_customizers: [replace_verifier],
+                                policies: [application])
+
+    assert_equal 400, replaced.push_handler.handle(SECRET, hour_old).status
+    assert_empty asked, "asked about a SET the configuration refuses"
+    assert_equal 202, replaced.push_handler.handle(SECRET, fresh).status
+    assert_equal [claims["jti"]], asked
+
+    # a verifier of another kind gets the policies around it
+    wrap = ->(built) { built.verifier = Wrapping.new(JwtVerifier.new(built.issuer, built.keys)) }
+    wrapped = receiver(config, http_client: transmitter.client, transmitter_customizers: [wrap])
+
+    assert_equal 400, wrapped.push_handler.handle(SECRET, hour_old).status
+  end
+
+  def test_family_of_the_configuration_is_registered_and_named_where_a_setting_names_one
+    transmitter = TestTransmitter.new
+    namespace = "https://events.configured.example/"
+    config = push_config(transmitter)
+    config.event_families = { "configured" => namespace }
+    config.event_aliases = { "ConfiguredThing" => "#{namespace}thing" }
+    config.set_validation.event_max_age = { "CONFIGURED" => 30 * 60 }
+    built = receiver(config, http_client: transmitter.client)
+    family = EventFamily.named("configured")
+
+    refute_nil family
+    assert_equal namespace, family.namespace
+    claims = transmitter.set_claims_with_payload("ConfiguredThing", alice(transmitter), {})
+    hour_old = transmitter.sign_set(claims.merge("iat" => Time.now.to_i - 3600))
+
+    assert_equal 400, built.push_handler.handle(SECRET, hour_old).status
+    assert_equal 202, built.push_handler.handle(SECRET, transmitter.sign_set(claims.merge("jti" => "fresh"))).status
+  end
+
+  def test_family_or_alias_that_is_refused_fails_the_start_and_registers_nothing
+    transmitter = TestTransmitter.new
+    config = push_config(transmitter)
+    config.event_families = { "refused-one" => EventFamily::CAEP.namespace, "refused-two" => "no-namespace" }
+    config.event_aliases = { "caep" => "https://events.refused.example/x", "Refused-One" => "urn:refused:one" }
+    refused = assert_raises(ConfigurationError) { receiver(config, http_client: transmitter.client) }
+
+    assert_equal %w[
+      easyssf.receiver.event-families.refused-one easyssf.receiver.event-families.refused-two
+      easyssf.receiver.event-aliases.caep easyssf.receiver.event-aliases.Refused-One
+    ], refused.failures.map { |failure| failure.split(":").first }, refused.failures.inspect
+    assert_nil EventFamily.named("refused-two")
+    refute EventTypes.alias?("Refused-One")
+  end
+
+  def test_family_without_event_types_cannot_be_asked_for_and_a_refused_event_type_fails_the_start
+    transmitter = TestTransmitter.new
+    config = push_config(transmitter)
+    config.event_families = {
+      "asked-empty" => "urn:asked:empty:",
+      "asked-broken" => EventFamilySettings.new(namespace: "urn:asked:broken:", event_types: ["fine", "bro%zzken"])
+    }
+    config.stream.events_requested = %w[asked-empty ASKED-BROKEN caep]
+    failures = assert_raises(ConfigurationError) { receiver(config, http_client: transmitter.client) }.failures
+
+    requested = failures.select { |failure| failure.start_with?("easyssf.receiver.stream.events-requested") }
+
+    assert_equal 1, requested.length, failures.inspect
+    assert_includes requested.first, "asked-empty"
+    assert_equal(1, failures.count { |failure| failure.start_with?("easyssf.receiver.event-families.asked-broken") })
+    assert_equal 2, failures.length, failures.inspect
+    assert_nil EventFamily.named("asked-empty")
+    refute EventTypes.alias?("AskedBrokenFine")
+  end
+
+  def test_family_mapping_of_the_configuration_with_what_is_no_setting_is_reported
+    config = ReceiverConfig.from_hash(
+      {
+        "transmitter-issuer" => "https://idp.example",
+        "expected-audience" => "app",
+        "event-families" => {
+          "bound-a" => { "namespace" => "urn:bound:a:", "event-typs" => ["x"] },
+          "bound-b" => { "event-types" => ["x"] },
+          "bound-c" => { "namespace" => "urn:bound:c:", "event-types" => "x" },
+          "bound-d" => 7
+        }
+      }
+    )
+    refused = assert_raises(ConfigurationError) { config.validate }
+
+    assert_equal %w[
+      easyssf.receiver.event-families.bound-a.event-typs easyssf.receiver.event-families.bound-b.namespace
+      easyssf.receiver.event-families.bound-c.event-types easyssf.receiver.event-families.bound-d
+    ], refused.failures.map { |failure| failure.split(":").first }, refused.failures.inspect
+  end
+
+  def test_family_of_the_configuration_names_its_event_types_and_stands_for_them_in_what_is_requested
+    transmitter = TestTransmitter.new
+    namespace = "https://events.fleet-config.example/v1/"
+    config = ReceiverConfig.from_hash(
+      {
+        "transmitter-issuer" => transmitter.issuer, "transmitter-access-token" => ACCESS_TOKEN,
+        "delivery-method" => "poll",
+        "event-families" => {
+          "fleet-config" => { "namespace" => namespace, "event_types" => %w[vehicle-parked vehicle-moved] },
+          "fleet-plain" => "urn:fleet:plain:"
+        },
+        "event-aliases" => { "FleetPlainThing" => "urn:fleet:plain:thing" },
+        "event-actions" => { "FleetConfigVehicleParked" => "log" },
+        "set-validation" => { "event-max-age" => { "fleetconfigvehiclemoved" => "1h" } },
+        "stream" => { "management" => "receiver",
+                      "events-requested" => %w[Fleet-Config fleet-plain CaepSessionRevoked] }
+      }
+    )
+
+    assert_equal EventFamilySettings.new(namespace: namespace, event_types: %w[vehicle-parked vehicle-moved]),
+                 config.event_families["fleet-config"]
+    assert_equal config, ReceiverConfig.from_hash(config.to_h)
+    built = receiver(config, http_client: transmitter.client)
+
+    assert_equal "#{namespace}vehicle-parked", EventTypes.resolve("FleetConfigVehicleParked")
+    registrar = built.transmitters[0].registrar
+    built.start
+    eventually(what: "the stream") { registrar.state.equal?(StreamRegistrarState::REGISTERED) }
+    built.stop
+
+    assert_equal ["#{namespace}vehicle-moved", "#{namespace}vehicle-parked", "urn:fleet:plain:thing",
+                  EventTypes::CAEP_SESSION_REVOKED], transmitter.streams[0]["events_requested"]
+  end
+
+  def test_limit_for_a_name_that_is_no_event_type_fails_the_start
+    transmitter = TestTransmitter.new
+    config = push_config(transmitter)
+    config.event_aliases = { "AcmeLogin" => "https://events.acme.example/login-limits" }
+    config.set_validation.event_max_age = {
+      "CaepSesionRevoked" => 300, "acmelogin" => 300, "https://events.acme.example/" => 3600, "risc" => 0
+    }
+    refused = assert_raises(ConfigurationError) { receiver(config, http_client: transmitter.client) }
+    failures = refused.failures.join("\n")
+
+    assert_includes failures, "set-validation.event-max-age.CaepSesionRevoked: is no event type"
+    assert_includes failures, "set-validation.event-max-age.risc: must be positive"
+    refute_includes failures, "acmelogin", "an alias of the configuration is an event type"
+    assert_equal 2, refused.failures.length
+  end
+
+  # easyssf.receiver.event-actions
+
+  # A session terminator that can take the login out of a session as well.
+  class EndingSessions
+    include EasySsf::SessionTerminator
+    include EasySsf::SessionReauthenticator
+
+    attr_accessor :terminated
+    attr_reader :asked
+
+    def initialize
+      @terminated = []
+      @asked = []
+    end
+
+    def terminate_sessions(subject, _issuers)
+      @terminated << subject
+      1
+    end
+
+    def require_authentication(subject, _issuers)
+      @asked << subject
+      1
+    end
+  end
+
+  # An action of the application.
+  class Recorded
+    include EasySsf::EventAction
+
+    attr_reader :name, :applied
+
+    def initialize(name)
+      @name = name
+      @applied = []
+    end
+
+    def apply(event, _context)
+      @applied << event.alias_name
+    end
+  end
+
+  def push(receiver, transmitter, event_type)
+    subject = Subjects.complex_subject(user: alice(transmitter), session: Subjects.opaque("s1"))
+
+    assert_equal 202, receiver.push_handler.handle(SECRET, transmitter.set(event_type, subject)).status
+  end
+
+  def test_events_do_what_the_configuration_maps_them_to
+    transmitter = TestTransmitter.new
+    config = push_config(transmitter)
+    # as an environment variable has the key, which takes the default away
+    config.event_actions = {
+      "caepsessionrevoked" => "ignore", "CaepAssuranceLevelChange" => "require-authentication",
+      "RiscAccountDisabled" => "LOGOUT_USER", "CaepDeviceComplianceChange" => "quarantine"
+    }
+    sessions = EndingSessions.new
+    quarantine = Recorded.new("quarantine")
+    built = receiver(config, http_client: transmitter.client, session_terminator: sessions,
+                             event_actions: [quarantine])
+    push(built, transmitter, "CaepSessionRevoked")
+
+    assert_empty sessions.terminated, "ignored"
+    push(built, transmitter, "CaepAssuranceLevelChange")
+
+    assert_equal 1, sessions.asked.length
+    assert_empty sessions.terminated, "the login is taken out, the session stays"
+    push(built, transmitter, "RiscAccountDisabled")
+
+    assert_equal ["s1", nil], sessions.terminated.map(&:session_id), "the session, then the sessions of the user"
+    # the default that nothing was said of
+    sessions.terminated = []
+    push(built, transmitter, "CaepCredentialChange")
+
+    assert_equal 2, sessions.terminated.length
+    push(built, transmitter, "CaepDeviceComplianceChange")
+
+    assert_equal ["CaepDeviceComplianceChange"], quarantine.applied
+  end
+
+  def test_action_of_the_application_replaces_the_one_of_the_receiver_of_that_name
+    transmitter = TestTransmitter.new
+    sessions = EndingSessions.new
+    own = Recorded.new("terminate-session")
+    built = receiver(push_config(transmitter), http_client: transmitter.client, session_terminator: sessions,
+                                               event_actions: [own])
+    push(built, transmitter, "CaepSessionRevoked")
+
+    assert_equal ["CaepSessionRevoked"], own.applied
+    assert_empty sessions.terminated
+  end
+
+  def test_deprecated_lists_replace_the_events_mapped_to_their_action
+    transmitter = TestTransmitter.new
+    config = push_config(transmitter)
+    config.session_termination.user_event_types = ["RiscAccountDisabled"]
+    config.session_termination.session_event_types = %w[CaepSessionEstablished RiscAccountDisabled]
+
+    assert_equal(
+      { EventTypes.resolve("RiscAccountDisabled") => "logout-user", # of both lists: it keeps logging the user out
+        EventTypes.resolve("CaepSessionEstablished") => "terminate-session" },
+      config.resolved_event_actions
+    )
+    sessions = EndingSessions.new
+    built = receiver(config, http_client: transmitter.client, session_terminator: sessions)
+    push(built, transmitter, "CaepSessionRevoked")
+    push(built, transmitter, "CaepCredentialChange")
+
+    assert_empty sessions.terminated, "the lists replace the defaults"
+    push(built, transmitter, "CaepSessionEstablished")
+
+    assert_equal ["s1"], sessions.terminated.map(&:session_id)
+  end
+
+  def test_event_action_for_something_that_is_no_event_type_or_no_action_fails_the_start
+    transmitter = TestTransmitter.new
+    config = push_config(transmitter)
+    config.event_aliases = { "AcmeLogin" => "https://events.acme.example/login-limits" }
+    config.event_actions = { "CaepSessionRevokd" => "ignore", "acmelogin" => "log" }
+    refused = assert_raises(ConfigurationError) { receiver(config, http_client: transmitter.client) }
+
+    assert_equal [
+      "easyssf.receiver.event-actions.CaepSessionRevokd: is no event type: neither the URI of one nor an alias"
+    ], refused.failures
+    config.event_actions = { "CaepSessionRevoked" => "lock-account" }
+    refused = assert_raises(ConfigurationError) { receiver(config, http_client: transmitter.client) }
+
+    assert_includes refused.message, "There is no action 'lock-account'"
+    assert_includes refused.failures[0], "log, logout-user, require-authentication, terminate-session"
+  end
+
+  def test_action_for_sessions_is_not_applied_where_there_are_none_and_a_warning_says_so
+    transmitter = TestTransmitter.new
+    config = push_config(transmitter)
+    config.event_actions = { "RiscAccountDisabled" => "logout-user", "CaepRiskLevelChange" => "log" }
+    log = StringIO.new
+    built = Receiver.new(config, http_client: transmitter.client, logger: Logger.new(log))
+    warnings = log.string.lines.select { |line| line.include?("WARN") }
+
+    assert_equal 1, warnings.count { |line| line.include?("event-actions maps") }, "not for the defaults"
+    assert_includes warnings.join, "RiscAccountDisabled to 'logout-user'"
+    # log applies in any application
+    push(built, transmitter, "CaepRiskLevelChange")
+
+    assert_includes log.string, "logged by the action 'log'"
+  end
+
   def test_session_terminator_is_called_for_session_events
     transmitter = TestTransmitter.new
     terminated = []

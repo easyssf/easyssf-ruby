@@ -9,6 +9,7 @@ class TestTransmitterTest < Minitest::Test
   MetadataLocation = T::MetadataLocation
   EventTypes = EasySsf::EventTypes
   StreamConfiguration = EasySsf::StreamConfiguration
+  StreamRequest = EasySsf::StreamRequest
   Subjects = EasySsf::Subjects
   PUSH_URI = EasySsf::PUSH_URI
   POLL_URI = EasySsf::POLL_URI
@@ -186,7 +187,7 @@ class TestTransmitterTest < Minitest::Test
 
   def test_creates_gets_lists_updates_and_deletes_the_stream
     streams = "#{transmitter.issuer}/ssf/streams"
-    request = StreamConfiguration.push(
+    request = StreamRequest.push(
       "https://app.example/ssf/push",
       authorization_header: "Bearer secret", events_requested: ["CaepSessionRevoked"], description: "the app"
     ).claims
@@ -239,8 +240,8 @@ class TestTransmitterTest < Minitest::Test
   def test_allows_one_stream_per_receiver_like_keycloak
     streams = "#{transmitter.issuer}/ssf/streams"
 
-    assert_equal 201, post(streams, json: StreamConfiguration.poll.claims, headers: AUTH).status
-    second = post(streams, json: StreamConfiguration.poll.claims, headers: AUTH)
+    assert_equal 201, post(streams, json: StreamRequest.poll.claims, headers: AUTH).status
+    second = post(streams, json: StreamRequest.poll.claims, headers: AUTH)
 
     assert_equal 409, second.status
     assert_equal(
@@ -265,11 +266,11 @@ class TestTransmitterTest < Minitest::Test
     transmitter.set_stream_issuer("https://other.example")
     transmitter.set_stream_issuer(nil)
 
-    assert_equal transmitter.issuer, transmitter.add_stream(StreamConfiguration.poll)["iss"]
+    assert_equal transmitter.issuer, transmitter.add_stream(StreamRequest.poll)["iss"]
   end
 
   def test_status_verify_and_subject_endpoints
-    stream_id = transmitter.add_stream(StreamConfiguration.poll.claims)["stream_id"]
+    stream_id = transmitter.add_stream(StreamRequest.poll.claims)["stream_id"]
     status_url = "#{transmitter.issuer}/ssf/status"
     status = post(status_url, json: { "stream_id" => stream_id }, headers: AUTH)
 
@@ -620,7 +621,7 @@ class TestTransmitterTest < Minitest::Test
   # The Rack application is what the ASGI application is in Python
   # (test_asgi_application_serves_the_handler); Rack has no lifespan and no other scopes.
   def test_rack_application_serves_the_handler
-    stream_id = transmitter.add_stream(StreamConfiguration.poll.claims)["stream_id"]
+    stream_id = transmitter.add_stream(StreamRequest.poll.claims)["stream_id"]
     env = {
       "REQUEST_METHOD" => "POST",
       "rack.url_scheme" => "https",
@@ -656,7 +657,7 @@ class TestTransmitterTest < Minitest::Test
   end
 
   def test_reset_forgets_streams_sets_and_reports_but_not_documents
-    transmitter.add_stream(StreamConfiguration.poll.claims)
+    transmitter.add_stream(StreamRequest.poll.claims)
     transmitter.queue_set(transmitter.set("CaepSessionRevoked", nil))
     transmitter.set_long_poll_hold(10)
     transmitter.set_available(false)

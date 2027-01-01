@@ -14,7 +14,9 @@ module EasySsf
       @handler = handler
       @cause = cause
       @failed = failed
-      super("#{failed} handler(s) failed for the SET, the first (#{handler}) with: #{cause&.message}")
+      # by its type: what a handler raises may quote what it called
+      super("#{failed} handler(s) failed for the SET, the first (#{handler}) with: " \
+            "#{cause.nil? ? "unknown" : Uris.type_name(cause)}")
     end
   end
 end

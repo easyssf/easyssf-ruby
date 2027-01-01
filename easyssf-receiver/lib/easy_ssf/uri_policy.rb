@@ -23,14 +23,7 @@ module EasySsf
     # not one: it resolves wherever its owner points it, so it does not earn the exemption from
     # https.
     def self.loopback?(url)
-      host = Internal.uri_or_nil(url)&.hostname.to_s.downcase
-      return true if host == "localhost" || host.end_with?(".localhost")
-      # IPAddr would take a prefix length or a zone as well; a host with neither is an address
-      return false unless host.match?(/\A[0-9a-f:.]+\z/)
-
-      IPAddr.new(host).loopback?
-    rescue IPAddr::Error
-      false
+      Uris.loopback?(url.to_s)
     end
 
     # Whether the URLs have the same scheme, host and effective port, the port being 443 for https
@@ -70,25 +63,33 @@ module EasySsf
     # Checks the issuer of a transmitter and returns it parsed (a URI).
     #
     # Raises UriPolicyError if the issuer is not an absolute https URL (http on loopback) without
-    # query or fragment.
+    # query, fragment or user information. The issuer is of the configuration of the
+    # application: the message names it, without what may be a secret (Uris.for_message).
     def check_issuer(issuer)
       uri = EasySsf.parse_absolute(issuer, "transmitter issuer")
       if uri.query || uri.fragment
-        raise UriPolicyError, "transmitter issuer must not have a query or fragment: #{issuer}"
+        raise UriPolicyError, "transmitter issuer must not have a query or fragment: #{Uris.for_message(issuer)}"
+      end
+      if Uris.user_information?(issuer.to_s)
+        # nothing of SSF logs in with a password in a URL: an issuer names a transmitter
+        raise UriPolicyError, "transmitter issuer must not have user information: #{Uris.for_message(issuer)}"
       end
 
-      check_scheme(uri, issuer, "transmitter issuer")
+      check_scheme(uri, issuer, "transmitter issuer", named: true)
       uri
     end
 
     # Checks an endpoint of the transmitter: its metadata, JWK Set, stream management or poll
     # endpoint. +description+ says what the endpoint is, for the message.
     #
-    # Raises UriPolicyError if the endpoint is not an absolute URL without fragment whose scheme
-    # passes the policy.
+    # Raises UriPolicyError if the endpoint is not an absolute URL without fragment and without
+    # user information whose scheme passes the policy. The message says what is wrong and does
+    # not name the URL: an endpoint the transmitter provides may hold a token.
     def check_endpoint(url, description)
       uri = EasySsf.parse_absolute(url, description)
-      raise UriPolicyError, "#{description} must not have a fragment: #{url}" if uri.fragment
+      raise UriPolicyError, "#{description} must not have a fragment" if uri.fragment
+      # a poll and the stream management are authorized with an access token
+      raise UriPolicyError, "#{description} must not have user information" if Uris.user_information?(url.to_s)
 
       check_scheme(uri, url, description)
       nil
@@ -110,20 +111,19 @@ module EasySsf
         raise UriPolicyError, "the SSF transmitter redirected more than #{MAX_REDIRECTS} times"
       end
       unless self.class.same_origin?(target, original)
-        raise UriPolicyError,
-              "the SSF transmitter redirected #{original} to another origin, #{target}, which is not followed"
+        raise UriPolicyError, "the SSF transmitter redirected to another origin, which is not followed"
       end
 
-      check_endpoint(target, "the redirect target of #{original}")
+      check_endpoint(target, "the redirect target")
     end
 
     private
 
-    def check_scheme(uri, url, description)
+    def check_scheme(uri, url, description, named: false)
       scheme = uri.scheme.downcase
       return if scheme == "https" || (scheme == "http" && (allow_insecure_http || self.class.loopback?(url)))
 
-      raise UriPolicyError, "#{description} must use https: #{url}"
+      raise UriPolicyError, "#{description} must use https#{": #{Uris.for_message(url)}" if named}"
     end
   end
 end

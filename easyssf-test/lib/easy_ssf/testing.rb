@@ -68,3 +68,6 @@ module EasySsf
     extend Waiting
   end
 end
+
+# where the exceptions of the library are made, see EasySsf::Uris.reason_of
+EasySsf::Uris.library_root(__dir__)

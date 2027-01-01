@@ -204,7 +204,10 @@ module EasySsf
       rescue StandardError => e # a handler's failure is the processor's to report
         name = EasySsf.handler_name(handler)
         @logger.error do
-          "An event handler failed: #{e.class.name}: #{e.message} " \
+          # by the type of what it raised, and without its backtrace: what a handler raises may
+          # quote what it called. The exception stays the cause of the HandlingError, for an
+          # application that wants it
+          "An event handler failed: #{Uris.type_name(e)} " \
             "jti=#{token.jti} transmitter=#{issuer} handler=#{name}"
         end
         failed += 1
@@ -293,7 +296,7 @@ module EasySsf
           begin
             renewed = @dedup.renew(@token, claim) # outside the lock: the store may do I/O
           rescue StandardError => e # a failed renewal is tried again
-            @logger.warn { "Could not renew the claim of a SET: #{e.class.name}: #{e.message} jti=#{@token.jti}" }
+            @logger.warn { "Could not renew the claim of a SET: #{Uris.type_name(e)} jti=#{@token.jti}" }
             next
           end
           if renewed.nil?

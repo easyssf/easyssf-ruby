@@ -178,9 +178,10 @@ module EasySsf
       uri = URI.parse(value.to_s)
       return uri unless uri.scheme.nil? || Claims.blank?(uri.host)
 
-      raise UriPolicyError, "#{description} must be an absolute URI with a host: #{value}"
-    rescue URI::InvalidURIError => e
-      raise UriPolicyError, "#{description} is not a valid URI: #{value} (#{e.message})"
+      raise UriPolicyError, "#{description} must be an absolute URI with a host"
+    rescue URI::InvalidURIError
+      # what the parser says ends with the text as it is: not quoted
+      raise UriPolicyError, "#{description} is not a valid URI"
     end
 
     # Performs one request and returns the HttpResponse whatever its status; the +send+ of the

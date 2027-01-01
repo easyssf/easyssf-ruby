@@ -11,7 +11,9 @@ Events (RFC 9967): a framework independent, thread based **receiver** library, a
 and an in-process test transmitter. The code sits in the authentication path of its users, so
 correctness of verification beats convenience everywhere. Receiver only, no transmitter.
 Apache-2.0. Status: pre-1.0, the version follows the other ports (`VERSION`, `0.9.0.dev`), at
-parity with easyssf 0.9.0 for Java.
+parity with the core and the receiver of what easyssf for Java ships next as 0.10.0 (the
+`Unreleased` section of its changelog; the Java checkout is on a branch with its transmitter
+proof of concept, `poc/transmitter_v2`).
 
 This is a port of [easyssf for Java](https://github.com/easyssf/easyssf), following the playbook
 of easyssf-go, easyssf-rust, easyssf-dotnet and easyssf-python. The Java code is the reference for
@@ -27,8 +29,8 @@ module. Gems, in dependency order:
 
 | Gem | Require | Holds | Port of | Depends on |
 |---|---|---|---|---|
-| `easyssf-core` | `easy_ssf` | The vocabulary: `EasySsf::Claims`, SETs (`EventToken`, `SetBuilder`), subjects, `DeliveryMethod`, `StreamConfiguration`, `TransmitterMetadata`, `EventTypes` with aliases, the typed events `EasySsf::Caep`, `Risc`, `Scim`; `easy_ssf/signing` (`EasySsf::Signing`) signs SETs and needs the jwt gem | Python `easyssf-core` | stdlib |
-| `easyssf-receiver` | `easy_ssf/receiver` | The receiver: verification, de-duplication, push and poll, stream management, typed handlers, revocation, session termination, metrics, `ReceiverConfig`, `Transmitter`, `Receiver`; client authentication at the token endpoint without a secret (`ClientAssertionProvider`, `ClientAssertionSigner`, the `with_...` factories of `ClientCredentialsTokenProvider`; Python's `clientauth`); `easy_ssf/rack` mounts the push endpoints and the revocation middleware on any Rack framework | Python `easyssf-receiver` (`asgi` and `wsgi` become `rack`) | core, jwt, faraday |
+| `easyssf-core` | `easy_ssf` | The vocabulary: `EasySsf::Claims`, SETs (`EventToken`, `SetBuilder`), subjects, `DeliveryMethod`, `Profile`, the stream types of both sides (`StreamRequest`, `StreamDelivery`, `StreamConfiguration`, `StreamStatus`, `StreamState`), `TransmitterMetadata` with `SpecVersion`, `EventTypes` with aliases and `EventFamily`, `Settings`, `ErrorCode`, `Unicode`, `Uris`, the events (`Event`, `StreamEvent`, `GenericEvent`, the typed `EasySsf::Caep`, `Risc`, `Scim`); `easy_ssf/signing` (`EasySsf::Signing`) signs SETs and needs the jwt gem | Python `easyssf-core` | stdlib |
+| `easyssf-receiver` | `easy_ssf/receiver` | The receiver: verification with policies (`SetPolicy`, `MaxAgePolicy`), de-duplication, push and poll, stream management, typed handlers, event actions, revocation, session termination, metrics, `ReceiverConfig`, `Transmitter`, `Receiver`; client authentication at the token endpoint without a secret (`ClientAssertionProvider`, `ClientAssertionSigner`, the `with_...` factories of `ClientCredentialsTokenProvider`; Python's `clientauth`); `easy_ssf/rack` mounts the push endpoints and the revocation middleware on any Rack framework | Python `easyssf-receiver` (`asgi` and `wsgi` become `rack`) | core, jwt, faraday |
 | `easyssf-test` | `easy_ssf/testing` | `EasySsf::Testing::TestTransmitter`: signs SETs, serves metadata and JWK Set, issues tokens (to a client with a secret, `private_key_jwt`, a client assertion or a certificate), emulates stream management and the poll endpoint, in-process through a Faraday adapter, over TLS on a loopback port for mutual TLS (`start_tls`, `new_tls_identity`); `eventually`, `during`, `ManualClock`, signing helpers | Python `easyssf-test` | core, jwt, faraday |
 
 `examples/` holds three applications on Sinatra and Puma, each with a Gemfile of its own that
@@ -239,6 +241,29 @@ bundle exec rake build                        # the gems into pkg/
   `Receiver#push_endpoints` maps the paths `push.endpoints` asks for to them; `EasySsf::Rack`
   serves that mapping and nothing else decides which endpoints exist.
 - **Handlers are idempotent** and a SET that any handler fails on is delivered again.
+- **No URL of the other side in a message or a log, and no text of somebody else.** A poll
+  endpoint, a JWK Set URL and the endpoints of the metadata are the transmitter's and may hold a
+  token: a message says what failed and not where ("Poll request failed with status 503", "GET
+  at the configuration endpoint of the transmitter failed"). A URL of the configuration (issuer,
+  metadata location, token endpoint) is named with `Uris.for_message`, without query, fragment
+  and user information. An exception that easyssf did not raise is named by its class
+  (`Uris.reason_of`, `Uris.type_name`), never by its message, in the message of an error as in a
+  log line; it stays the `cause`. Of an error response only a code that is known is taken
+  (`EasySsf.known_error_code`). A new message follows this, and a test asserts that a secret in
+  a URL does not show.
+- **What an application says and what a peer sent are read differently.** Event types an
+  application lists are resolved with `EventTypes.resolve_all`: an alias in any case, the name
+  of a family for all its event types, and a name that is none of these is refused. What a
+  transmitter sent is event types and nothing else (`StreamRequest.as_sent`, `from_claims`):
+  lenient, never expanded, never a reason to fail but where a strict parser is asked for
+  (`StreamRequest.parse`, which names the member it refuses).
+- **A policy is asked after verification, never instead of it**, and a verifier never loses one:
+  `EasySsf.apply_policies` adds to a `JwtVerifier` what it does not have (`==`) and wraps any
+  other verifier.
+- **The json gem refuses a lone surrogate escape** (RFC 8259, section 8.2) since 2.10 and has no
+  option for it. The verifier still checks (`Unicode.unicode?`) for the versions before; the
+  poller reads a refused poll response once more with `Unicode.without_lone_surrogates`, and a
+  key that was changed that way cannot be reported, where Java and Python report it.
 - Value objects are frozen where nothing mutates them. `freeze` is shallow: what a handler gets
   is frozen at any depth, so an `EventToken` copies its claims and freezes every Hash, Array and
   String in the copy (`Internal.frozen_copy`), and a handler cannot change what the next handler

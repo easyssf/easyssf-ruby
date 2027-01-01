@@ -6,7 +6,8 @@ module EasySsf
     # +cause+ is the error of the store.
     def initialize(cause)
       @cause = cause
-      super("the dedup store failed: #{cause&.message}")
+      # by its type: a store quotes what the database said, the key of a row for instance
+      super("the dedup store failed: #{cause.nil? ? "unknown" : Uris.type_name(cause)}")
     end
   end
 end

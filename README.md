@@ -41,7 +41,8 @@ A receiver that registers its stream or polls is started as well: `receiver.star
 application starts, `receiver.close` when it stops, or `EasySsf::Rack.start(receiver)` for both.
 See [Rack](#rack), [Rails](#rails) and [Sinatra](#sinatra).
 
-Version 0.9.0.dev, at feature parity with [easyssf 0.9.0 for Java](https://github.com/easyssf/easyssf):
+Version 0.9.0.dev, at feature parity with the core and the receiver of what
+[easyssf for Java](https://github.com/easyssf/easyssf) ships next as 0.10.0:
 the version follows the other easyssf libraries, and below 1.0 a release may break the API when
 the [CHANGELOG](CHANGELOG.md) says so. Ruby 3.3 or later, Apache-2.0. What the
 port lacks compared to the Java and Python libraries is listed under
@@ -77,12 +78,19 @@ keys, as `JSON.parse` returns them.
   `PS384`, `PS512`, `ES384` and `ES512`, and RSA keys of at least 2048 bits. `ES256`, on a 256-bit
   elliptic curve, which is being deprecated for JOSE, is accepted when
   `set-validation.accepted-algorithms` lists it, with a warning. Ed25519 (`EdDSA`) is not
-  supported yet. A `jti` of more than 255 characters, which the database stores of the other ports
-  could not keep, is rejected.
+  supported yet. A `jti` of more than 255 characters or with the character U+0000, which the
+  database stores of the other ports could not keep, is rejected; so is a SET with text that is
+  not Unicode (an escaped surrogate without its pair, RFC 8259, section 8.2) anywhere in its
+  header or claims, and one with an event whose name is empty (RFC 8417, section 2.2).
+- Applies **policies**, what a receiver demands of a SET beyond its validity: a maximum age by
+  event type, namespace or family (`set-validation.max-age`, `event-max-age`), and the policies
+  of the application, see [Policies](#policies).
 - Resolves **subjects** (RFC 9493): every simple format, complex subjects, aliases, the `scim`
   format, and the conventions of early SSF drafts and of Keycloak behind explicit modes.
 - Knows the **event types** of SSF, CAEP, RISC and SCIM Events (RFC 9967) by URI and by alias
-  (`CaepSessionRevoked`), and lets you register aliases for vendor specific types. The **typed
+  (`CaepSessionRevoked`), and lets you register aliases for vendor specific types and **families**
+  of event types of your own or of a profile that is still a draft, see
+  [Event types of your own](#event-types-of-your-own). The **typed
   handlers** `CaepHandler`, `RiscHandler` and `ScimHandler` dispatch by kind with typed access to
   the payload (`event.credential_type`, `event.reason_admin`, `event.data`).
 - **Receives pushed SETs** (RFC 8935): checks the transmitter's `Authorization` header in constant
@@ -317,7 +325,7 @@ keyword arguments and accessors in snake_case with durations in seconds:
 | Setting | Default | |
 |---|---|---|
 | `enabled` | `true` | Switches the receiver off entirely when `false`: `Receiver.new` raises `EasySsf::ReceiverDisabledError`. |
-| `transmitter-issuer` | | Issuer of the transmitter, must match `iss` of every SET. An `https` URL without query or fragment; `http` only on loopback addresses or with `allow-insecure-http`. Required unless transmitters are configured by name. |
+| `transmitter-issuer` | | Issuer of the transmitter, must match `iss` of every SET. An `https` URL without query, fragment or user information; `http` only on loopback addresses or with `allow-insecure-http`. Required unless transmitters are configured by name. |
 | `transmitter-metadata-url` | derived | By default `<host>/.well-known/ssf-configuration<issuer-path>` (SSF 1.0, section 7.2), falling back to `<issuer>/.well-known/ssf-configuration`. |
 | `transmitter-jwks-url` | from metadata | Skips metadata discovery for the keys when set. |
 | `allow-insecure-http` | `false` | Accepts `http` for the transmitter issuer and the endpoints it publishes on any host, with a warning on startup. For development only. |
@@ -335,13 +343,14 @@ keyword arguments and accessors in snake_case with durations in seconds:
 | `oauth2.private-key-jwt.private-key-password` | | The password of the key, if it is encrypted. |
 | `oauth2.private-key-jwt.key-id` | | The `kid` of the client assertion; none is sent when not set. |
 | `oauth2.private-key-jwt.algorithm` | by the key | `RS256` for an RSA key (or `RS384`, `RS512`, `PS256`, `PS384`, `PS512`), `ES256`, `ES384` or `ES512` by the curve of an EC key. |
+| `oauth2.private-key-jwt.certificate` | | The certificate of the private key, PEM: its location or the PEM content, for an authorization server that finds the key of the client by its certificate, Microsoft Entra ID for instance. The client assertion then names it in its `x5t#S256` header. A certificate that is not the one of the private key is refused. |
 | `oauth2.private-key-jwt.audience` | the token endpoint | The `aud` of the client assertion, for an authorization server that expects its issuer there. |
 | `oauth2.client-assertion.file` | | The file with the JWT of the platform, read for every token request; without it the `client_assertion_provider:` given to `Receiver.new` provides the JWT. |
 | `oauth2.expiry-safety-window` | `30s` | How long before its expiry an access token is renewed, at most a quarter of its lifetime. |
 | `oauth2.additional-parameters.<name>` | | Form parameters sent with the token request in addition to the grant. |
 | `stream.management` | `none` | `receiver` makes the application create or update its stream on startup. |
 | `stream.id` | | Stream created at the transmitter, looked up on startup. |
-| `stream.events-requested` | | For a stream managed by the receiver; aliases or URIs. None are requested while empty. |
+| `stream.events-requested` | | For a stream managed by the receiver; aliases or URIs, and the name of a family for all its event types (`caep`, `risc`, `scim`, or one of `event-families` that names event types). A name that is none of these fails the start. None are requested while empty. |
 | `stream.description` | | For a stream managed by the receiver. |
 | `stream.delete-on-shutdown` | `false` | For a stream managed by the receiver. |
 | `poll.endpoint-url` | from the stream | |
@@ -360,6 +369,8 @@ keyword arguments and accessors in snake_case with durations in seconds:
 | `set-validation.subject-compatibility` | `strict` | Requires the top-level `sub_id` claim of SSF 1.0. `legacy` accepts SETs of transmitters following earlier drafts, which put the subject into the event. |
 | `set-validation.clock-skew` | `1m` | Tolerance for `iat` in the future. |
 | `set-validation.allow-any-audience` | `false` | Accepts SETs with any `aud` when no audience is configured or known from a stream. For a transmitter that sends no `aud` only; with it the receiver also accepts SETs the transmitter issued for other receivers. |
+| `set-validation.max-age` | `0s` | How long ago a SET may have been issued (`iat`) whose events `event-max-age` says nothing of; `0s` for any age. No clock skew is added. A transmitter delivers a SET again with the `iat` it had, so a limit has to be longer than the transmitter keeps trying. |
+| `set-validation.event-max-age.<name>` | | How old a SET with an event may be: by event type (alias or URI), by what the URIs of some event types start with (a name that ends with `/` or `:`) or by event family (`caep`, `risc`, `scim`, `ssf` or one of `event-families`). An event type comes before a namespace, the longest first, that before its family, and that before `max-age`; of several events in a SET the shortest age holds. A name that is none of these fails the start. |
 | `push.endpoint-path` | `/ssf/push` | Where the application mounts the push endpoint (`Receiver#push_endpoint_path`). Read at the root only, as it is one for the receiver. |
 | `push.endpoints` | `shared` | `shared`: one endpoint for all transmitters; `per-transmitter`: one for each at the endpoint path followed by its name; `both`. See [A push endpoint per transmitter](#a-push-endpoint-per-transmitter). Read at the root only. |
 | `push.expected-auth-header` | | Exact `Authorization` header value the transmitter must send. |
@@ -367,6 +378,8 @@ keyword arguments and accessors in snake_case with durations in seconds:
 | `transmitters.<name>` | | A further transmitter, with the settings from `transmitter-issuer` to `push.delivery-endpoint-url`. |
 | `understood-subject-members` | `user`, `session`, `device`, `application`, `tenant`, `org_unit`, `group` | The members of a complex subject the application interprets; a SET with a member the transmitter declared critical that is not listed is rejected. |
 | `event-aliases.<alias>` | | Aliases for event type URIs, e.g. `AcmeLogin: https://events.acme.example/login`, usable wherever an event type is named. Registered only after the whole configuration passed validation. |
+| `event-families.<name>` | | Families of event types of the application or of a profile that is still a draft: the namespace its event type URIs begin with, as the value or as `namespace`, and optionally `event-types`, its event types by what follows the namespace, each of which gets an alias (`wise` with `workload-disabled` is `WiseWorkloadDisabled`). See [Event types of your own](#event-types-of-your-own). |
+| `event-actions.<event type>` | `CaepSessionRevoked: terminate-session`, `CaepCredentialChange: logout-user` | What an event does, by alias or URI (an alias is found whatever its case is): `terminate-session`, `logout-user`, `require-authentication`, `log`, `ignore`, or the name of an action of the application. Entries add to the defaults. A key that is no event type fails the start. See [Event actions](#event-actions). |
 | `http.timeout` | `5s` | Timeout per call to the transmitter; a long poll waits its hold time plus a margin regardless. |
 | `http.user-agent` | | `User-Agent` header for calls to the transmitter; the one of Faraday when not set. |
 | `http.max-response-size` | `4MB` | Largest response body accepted from the transmitter (metadata, JWK Set, token, stream configurations, poll responses); a larger one fails the call as if the transmitter were unavailable. |
@@ -382,8 +395,8 @@ keyword arguments and accessors in snake_case with durations in seconds:
 | `revocation.user-event-types` | | Events that revoke all tokens of the user they name issued up to the event, also when the subject names a session as well (a subject that only names a session revokes that); `CaepCredentialChange` or `RiscAccountDisabled` for instance. |
 | `revocation.ttl` | `24h` | How long a revocation is remembered; at least the longest access token or cookie lifetime, or a revoked token is accepted again once the revocation is forgotten. |
 | `session-termination.enabled` | `true` | End server-side sessions through the `session_terminator:` given to `Receiver.new`. |
-| `session-termination.session-event-types` | `CaepSessionRevoked` | Events that terminate the session (or user sessions) of their subject. |
-| `session-termination.user-event-types` | `CaepCredentialChange` | Events that terminate all sessions of their subject's user. |
+| `session-termination.session-event-types` | | Deprecated, removed in 0.11.0: use `event-actions`. If set, it replaces the events mapped to `terminate-session`. |
+| `session-termination.user-event-types` | | Deprecated, removed in 0.11.0: use `event-actions`. If set, it replaces the events mapped to `logout-user`. |
 | `session-termination.scim-attribute-claims.<attribute>` | `externalId: sub`, `id: sub`, `userName: preferred_username` | Attributes of the `scim` subject of a SCIM Event and the claim of the logged-in user each is compared with. |
 | `data.enabled` | `true` | The `data` settings are those of the database stores of the other ports. They are read and validated so that one configuration file serves every port; this port has no database stores yet and nothing uses them. |
 | `data.initialize-schema` | `embedded` | `embedded`, `always` or `never`. |
@@ -438,6 +451,23 @@ wants to change a payload copies it first.
 `context.event_token` is the `EasySsf::EventToken` itself: `jti`, `issuer`, `issued_at`,
 `audience`, `txn`, `events` (payloads by event type URI) and the raw `claims`.
 
+`context.events` gives the events of the SET, each as the type of its family:
+`EasySsf::Caep::Event`, `Risc::Event`, `Scim::Event`, `EasySsf::StreamEvent` for the events about
+the stream itself (verification, stream updated) and `EasySsf::GenericEvent` for an event type
+the library has no model of. All of them are an `EasySsf::Event`: `event_type`, `alias_name` (`nil`
+for a type without an alias), `payload` and `initiator` (the `initiating_entity` of CAEP, an
+`EasySsf::InitiatingEntity`). `context.events(EasySsf::Caep::Event)` gives those of one class, and
+`EasySsf.for_events` makes a handler that is called for each event of a class:
+
+```ruby
+on_caep = EasySsf.for_events(EasySsf::Caep::Event) do |event, context|
+  puts "#{event.alias_name} by #{event.initiator} for #{context.subject_for(event.event_type).sub}"
+end
+```
+
+A class the receiver makes no events of, one of the application for instance, is refused with an
+`ArgumentError`: its handler would never be called.
+
 ### Typed handlers
 
 `CaepHandler`, `RiscHandler` and `ScimHandler` have one method per kind of event. Subclass one,
@@ -483,6 +513,106 @@ does not know goes to `on_other_caep_event` or `on_other_risc_event`. A handler 
 `on_caep_event` (`on_risc_event`, `on_scim_event`) sees every event of its family through that
 method instead and dispatches with `EasySsf.dispatch_caep_event(self, event, context)` when it
 wants to. A class that cannot subclass the handler defines only the methods it acts on.
+
+### Policies
+
+A policy is what a receiver demands of a SET beyond what makes it a valid SET of its transmitter.
+Policies are asked once the signature and the claims are verified, in order, and a SET one of them
+refuses is answered like one that is not valid: it is not handled, not recorded as processed, and
+a transmitter that pushes it gets the error code (RFC 8935, section 2.4; `EasySsf::ErrorCode` has
+`ACCESS_DENIED` and `AUTHENTICATION_FAILED` as well).
+
+`EasySsf::MaxAgePolicy` is the one for the age of a SET (`iat`). The receiver makes it of
+`set-validation.max-age` and `set-validation.event-max-age`:
+
+```yaml
+set-validation:
+  max-age: 24h                       # every event nothing else is said of
+  event-max-age:
+    caep: 1h                         # a family
+    CaepSessionRevoked: 5m           # an event type, by alias or URI
+    https://events.acme.example/: 2h # what the URIs of some event types start with
+```
+
+The limit of an event type comes before the one of a namespace, the longest first, that before
+its family, and that before `max-age`; a SET with several events is held to the shortest. Nothing
+is refused unless a limit is configured: RFC 8417 does not limit the age of a SET, and a
+transmitter delivers one again, for hours or days, with the `iat` it had. No clock skew is added.
+A key that is no event type, family or namespace fails the start, so that a limit is never one
+for nothing; an alias is found whatever its case is, as an environment variable has it.
+
+A policy of the application is an object with `check(token)` (`EasySsf::SetPolicy`) or anything
+that responds to `call`, and raises an `EasySsf::RejectedError` to refuse a SET:
+
+```ruby
+no_credential_changes = lambda do |token|
+  if token.events.key?(EasySsf::EventTypes::CAEP_CREDENTIAL_CHANGE)
+    raise EasySsf::RejectedError.new(EasySsf::ErrorCode::ACCESS_DENIED, "No credential changes from this transmitter")
+  end
+end
+
+receiver = EasySsf::Receiver.new(config, policies: [no_credential_changes])
+```
+
+The policies hold for the verifier every transmitter has in the end, also one a
+`transmitter_customizers:` callable put in: a `JwtVerifier` is given each policy it does not have
+yet (`JwtVerifier#add_policy`; two `MaxAgePolicy` with the same limits are equal), any other
+verifier gets them around it (`EasySsf.with_policies`, a `PolicyVerifier`). No verifier loses a
+policy by this. `EasySsf.apply_policies(verifier, policies)` does the same for a verifier built
+by hand.
+
+### Event types of your own
+
+Vendor specific event types get an alias with `event-aliases`. A whole set of them, the events of
+an application or of a profile that is still a draft, is a family: a name and the namespace its
+event type URIs begin with. The library has `ssf`, `caep`, `risc` and `scim`
+(`EasySsf::EventFamily::CAEP`); further ones are registered, which is how a draft such as the
+Workload Identity Shared Events profile (OpenID WISE) is supported without a constant that would
+be wrong once the draft changes:
+
+```yaml
+event-families:
+  wise:
+    namespace: https://schemas.openid.net/secevent/wise/event-type/
+    event-types: [workload-disabled, credential-revoked]   # aliases WiseWorkloadDisabled, WiseCredentialRevoked
+  acme: https://events.acme.example/                       # the namespace alone
+```
+
+```ruby
+wise = EasySsf::EventFamily.register("wise", "https://schemas.openid.net/secevent/wise/event-type/")
+wise.register_event_types("workload-disabled")   # the alias WiseWorkloadDisabled
+EasySsf::EventTypes.family_of("WiseWorkloadDisabled") # => wise
+```
+
+- A name or a namespace another family has is refused, and a name is a family or an alias of an
+  event type and never both, whatever its case. Of two namespaces of which one begins with the
+  other, the longer one is the family of an event type.
+- The name of a family is used where a setting names one (`set-validation.event-max-age.wise`)
+  and stands for all its event types where the application lists several
+  (`stream.events-requested: [wise, CaepSessionRevoked]`, `EasySsf::EventTypes.resolve_all`):
+  `caep` is every CAEP event type the library has a constant for, a registered family the event
+  types it named. What a transmitter sends is never read that way.
+- Where the application lists event types, a name that is no event type, neither an absolute
+  URI, an alias nor a family, is refused: a misspelled alias would otherwise be asked of the
+  transmitter as an event type that is no URI.
+- `EasySsf::EventTypes.resolve_name` finds the event type a configuration names: a URI, an alias,
+  or an alias in another case if only one alias is written that way, and `nil` for anything else.
+- Families and aliases are kept once per process (`EasySsf::Settings`, which `Receiver.new`
+  applies after the whole configuration passed), so a transmitter in the same application has
+  them as well.
+
+An event the library has no model of is an `EasySsf::GenericEvent`, and
+`EasySsf::GenericEvent.builder` builds one member by member, with a method for the members CAEP
+1.0, section 2 defines for all its events and other profiles take over:
+
+```ruby
+event = EasySsf::GenericEvent.builder("WiseWorkloadDisabled")
+                             .event_timestamp(Time.now)       # written in seconds
+                             .initiating_entity(:policy)
+                             .reason_admin("en", "Attestation failed")
+                             .member("workload_id", "spiffe://example.org/billing")
+                             .build
+```
 
 ### Subjects
 
@@ -752,6 +882,21 @@ end
   transmitter that answers a poll without SETs with an empty body or without `sets`, set
   `poll.allow-empty-response`.
 - A `429` or a `Retry-After` header pauses the poller, for at most `poll.rate-limit.max-backoff`.
+  A poller that stops does not send its pending acknowledgements while the transmitter asked it
+  to wait; they stay pending.
+- A poll goes on fetching a backlog (`moreAvailable`) only after a response of which at least one
+  SET was acknowledged or reported, and a SET that could not be settled is handled once per poll:
+  a handler that fails is not called a hundred times in a row.
+- An acknowledgement or error report for a SET whose `jti` a store may not keep (empty, longer
+  than 255 characters, with U+0000) is not given to the `PollAckStore`: the poller keeps it in
+  memory until a request carried it, for at most 100 SETs and a `jti` of up to 8192 characters,
+  under the key the store would keep it under, so that it is never sent to another transmitter or
+  endpoint. These reports go first and count for a batch.
+- A poll response with an escaped surrogate that has no pair (RFC 8259, section 8.2) is one the
+  json gem refuses as a whole. The poller reads it once more with such escapes replaced, so that
+  the other SETs are handled; a SET listed under a key that was changed that way is neither
+  handled nor reported, as neither the key nor a report under it can be written, and comes again.
+  The Java and Python libraries report it under the key it came with.
 
 With `poll.auto-startup: false` the receiver does not poll by itself; the application calls
 `poll_now`, from a scheduled job for example. It returns the number of SETs fetched and raises
@@ -781,8 +926,27 @@ configuration: transmitters keep the header to themselves as a rule, and a heade
 since the stream was created would otherwise never reach the transmitter. Expect one `PATCH` of
 the stream per start.
 
+What a receiver asks of a stream is an `EasySsf::StreamRequest`; what the transmitter answers
+with is an `EasySsf::StreamConfiguration`. `StreamRequest.push(url, authorization_header:,
+events_requested:, description:)` and `StreamRequest.poll(...)` make the usual ones,
+`StreamRequest.new(delivery:, events_requested:, description:, properties:)` any other, and a
+member that is `nil` is one the request does not say, which an update leaves as it is. Members a
+transmitter defines for itself go into `properties:` (or `request.with_property(name, value)`,
+`StreamDelivery#with_property` for an option of the delivery): they are sent as they are and
+compared when the registrar decides whether an existing stream satisfies the request
+(`StreamConfiguration#satisfies?`), numbers as JSON numbers, so `10` is `10.0`. A property whose
+value is `nil` is one that is not there. The delivery method names of the drafts before SSF 1.0
+are recognised as push and poll (`StreamDelivery#push?`, `#poll?`, `#legacy_method?`).
+
+`StreamConfiguration.push` and `StreamConfiguration.poll`, a `StreamConfiguration` given to
+`StreamClient#create_stream`, `#replace_stream` or `StreamRegistrar.for_managed_stream`, and a Hash
+given to `StreamClient#update_stream` still work as until 0.9.0, with a deprecation warning
+(`ruby -W:deprecated`), and are removed in 0.11.0.
+
 The `StreamClient` of a transmitter calls the management API directly: the status of the stream,
-its subjects, a verification event.
+its subjects, a verification event. A status is text, so that one the specification does not
+define can still be read; `status.state` is the `EasySsf::StreamState` (`ENABLED`, `PAUSED`,
+`DISABLED`) or `nil`, and `status.enabled?`, `paused?` and `disabled?` ask for one.
 
 ```ruby
 transmitter = receiver.transmitter("default")
@@ -803,9 +967,10 @@ state = transmitter.verification.request_verification(client, stream_id)
 
 `client.streams`, `stream(id)`, `create_stream`, `update_stream`, `replace_stream` and
 `delete_stream` cover the configuration endpoint; a failed call raises `EasySsf::StreamError` with
-the HTTP `status` and, in its message, the error code and description of the error document of the
-transmitter, not the response body as it is, which may echo the `Authorization` header of the push
-endpoint. A verification event is validated before the handlers see it: it has to name
+the HTTP `status` and a message that names the endpoint by what it is for, not by its URL, and the
+error code of the error document of the transmitter if it is one the library knows
+(`EasySsf.known_error_code`). Neither the description nor the response body is quoted: they are
+text of the transmitter, which may echo the `Authorization` header of the push endpoint. A verification event is validated before the handlers see it: it has to name
 the stream of the receiver (`invalid_request` otherwise), and while the receiver waits for the
 answer to a verification request, a state the event echoes has to be the one it sent
 (`invalid_state` otherwise). An event with a state nobody asked for is accepted, as some
@@ -842,6 +1007,12 @@ oauth2:
   of the curve P-256 is used with a warning, as `ES256` is being deprecated. In code:
   `EasySsf::ClientCredentialsTokenProvider.with_private_key_jwt`, with `EasySsf.load_private_key`
   for the key (an `OpenSSL::PKey`).
+  The JWT has the `typ` header `JWT` and the claim `nbf`, the time it was issued at. With
+  `private-key-jwt.certificate` (`certificate:` in code, `EasySsf.load_certificate`) it names the
+  certificate of the key in its `x5t#S256` header (RFC 7515, section 4.1.8), for an authorization
+  server that finds the key of the client by its certificate: Microsoft Entra ID looks for the
+  thumbprint and not for a `kid`, and documents `PS256` for its certificate credentials. Not yet
+  tried against an Entra tenant.
 - **`client-assertion`**: a JWT the platform issues for the workload, such as the projected
   service account token of a Kubernetes pod, read from `oauth2.client-assertion.file` with every
   token request, or provided by the `client_assertion_provider:` given to `Receiver.new`, a
@@ -935,14 +1106,50 @@ which matches whatever the issuer, a transmitter ends the sessions of the users 
 identity provider. A terminator that takes the subject only, as before 0.9.0, is refused with an
 `ArgumentError` when the receiver is built.
 
-`easyssf.receiver.session-termination` says which events end which sessions (`CaepSessionRevoked`
-ends the session named, or all sessions of the user if it names none; `CaepCredentialChange` all
-sessions of the user) and how a `scim` subject is matched (`externalId` and `id` with `sub`,
+[`event-actions`](#event-actions) says which events end which sessions (`CaepSessionRevoked`
+ends the session named, or all sessions of the user if it names none; `CaepCredentialChange` the
+session it names, if any, and all sessions of the user), and
+`easyssf.receiver.session-termination` how a `scim` subject is matched (`externalId` and `id` with `sub`,
 `userName` with `preferred_username` by default; `EasySsf.subject_matches_with?` takes other
 pairs). A session is matched by its `sid` and, if the event names an issuer, by `iss` as well; a
 user by `iss` and `sub`, by `email` ignoring case, or by the claim named like the format
 (`phone_number`). The terminator runs on the thread that handles the SET and has to be safe
 for concurrent use; one that raises leaves the SET for redelivery.
+
+### Event actions
+
+`easyssf.receiver.event-actions` maps an event type to what it does:
+
+```yaml
+event-actions:
+  CaepSessionRevoked: terminate-session        # the default
+  CaepCredentialChange: logout-user            # the default
+  CaepAssuranceLevelChange: require-authentication
+  RiscAccountDisabled: logout-user
+  CaepRiskLevelChange: log
+  CaepDeviceComplianceChange: quarantine       # an action of the application
+  CaepTokenClaimsChange: ignore
+```
+
+| Action | What it does |
+|---|---|
+| `terminate-session` | Ends the session the event names, or all sessions of its user if it names none. |
+| `logout-user` | Ends the session the event names, if any, by itself, and then all sessions of its user. The session terminator is called twice for such an event: the session is ended whether or not the user of the event is found in it, and it is all there is to end for an event that names no user. |
+| `require-authentication` | Takes the login out of the session and keeps the session, where the terminator responds to `require_authentication(subject, issuers)` (`EasySsf::SessionReauthenticator`); a terminator that cannot ends the session instead, so that nobody stays logged in who should not. |
+| `log` | Logs the event with its subject and does nothing else (`EasySsf::LoggingEventAction`), to see what a transmitter sends before acting on it. |
+| `ignore` | Nothing, which takes a default away. |
+| any other name | The action of that name given to the receiver: an object with `name` and `apply(event, context)` (`EasySsf::EventAction`), `Receiver.new(config, event_actions: [Quarantine.new])`. One with the name of an action above replaces it. |
+
+The three actions for sessions need a `session_terminator:`; where there is none they are not
+applied, and the receiver warns about such an entry at the start unless it is one of the two
+defaults. `log`, `ignore` and the actions of the application apply in any application, a resource
+server as well. Other handlers see the event whatever it is mapped to: the revocation of access
+tokens goes by `revocation.*`. A key that is no event type and an action nobody has fail the
+start. Like a handler, an action is idempotent, and one that raises has the SET delivered again.
+
+The lists `session-termination.session-event-types` and `user-event-types` are deprecated and
+removed in 0.11.0: a list that is set replaces the events mapped to its action. An event type of
+both lists keeps logging the user out.
 
 ## Sharing state between instances
 
@@ -1295,6 +1502,12 @@ encoded_set = signer.sign(claims)               # typ secevent+jwt, kid key-1
 jwks = EasySsf::Signing.jwk_set(signer)         # the JWK Set to publish at the jwks_uri
 ```
 
+`transmitter.sign_set` takes the claims as a Hash or as JSON text, which is signed as it is, for
+a SET no JSON writer produces (an escaped surrogate without its pair, a member twice).
+`transmitter.require_private_key_jwt(certificate)` with an `OpenSSL::X509::Certificate` or a
+`TlsIdentity` makes the token endpoint find the key of the client by the `x5t#S256` header of its
+assertion, as Microsoft Entra ID does.
+
 ## Examples
 
 [`examples/`](examples/README.md) holds the ports of the Spring Boot examples, each with a README of its
@@ -1317,6 +1530,14 @@ differs:
 - Threads instead of an event loop: every method blocks, there is no async API.
 - One flat `EasySsf` namespace; absent values are `nil`; durations are seconds; the HTTP client is
   a `Faraday::Connection`; the web integration is Rack.
+
+- Messages and logs name no URL the other side provides (a poll endpoint may hold a token) and
+  quote no text of somebody else: an exception that is not one of easyssf is named by its class
+  (`EasySsf::Uris.reason_of`), a URL of the configuration without query, fragment and user
+  information (`EasySsf::Uris.for_message`). The exception stays the `cause` of the error.
+- A key of a poll response that is not Unicode cannot be reported, see [Polling](#polling).
+- `Event#alias_name` is `alias` in Python, a keyword here; `Settings::EVENT_FAMILY` and
+  `EVENT_ALIAS` are Strings where Python has an enumeration.
 
 What the Java and Python libraries have and this port does not:
 

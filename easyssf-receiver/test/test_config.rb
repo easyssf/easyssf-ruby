@@ -108,7 +108,7 @@ class ConfigTest < Minitest::Test
       failure.start_with?("#{SECTION}.transmitters..delivery-method: must be push or poll")
     end)
     assert_includes failures, "#{weird}.transmitter-issuer: transmitter issuer must not have a query or fragment: " \
-                              "https://weird.example?x=1"
+                              "https://weird.example (the rest of the URL is left out)"
     assert(failures.any? do |failure|
       failure.start_with?("#{weird}.transmitter-jwks-url: the JWK Set URL must use https")
     end)
@@ -119,7 +119,7 @@ class ConfigTest < Minitest::Test
     assert(failures.any? { |failure| failure.include?("transmitters.weird.set-validation.subject-compatibility") })
     assert(failures.any? do |failure|
       failure.start_with?(
-        "#{weird}.poll.endpoint-url: the poll endpoint must be an absolute URI with a host: not-a-url"
+        "#{weird}.poll.endpoint-url: the poll endpoint must be an absolute URI with a host"
       )
     end)
     # insecure http is accepted on loopback and with allow-insecure-http

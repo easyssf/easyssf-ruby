@@ -12,12 +12,12 @@ module EasySsf
     attr_reader :stream
 
     # +expected_issuer+ is the issuer of the transmitter, +stream+ the stream the transmitter
-    # returned. The message says which stream was returned with which issuer instead of which.
+    # returned. The message does not quote what the transmitter returned: it is at the error
+    # for whoever handles it.
     def initialize(expected_issuer, stream)
       @expected_issuer = expected_issuer
       @stream = stream
-      super("The transmitter returned stream #{stream.stream_id} with the issuer #{stream.issuer.inspect} " \
-            "instead of #{expected_issuer.inspect}")
+      super("The transmitter returned a stream with another issuer than the one it is configured with")
     end
   end
 end

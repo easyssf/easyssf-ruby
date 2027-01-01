@@ -11,7 +11,9 @@ module EasySsf
     def initialize(message, cause: nil)
       @detail = message
       @cause = cause
-      super(cause.nil? ? message : "#{message}: #{cause.message}")
+      # an error of the HTTP client may name the URL it called: text of somebody else is not
+      # quoted, only what easyssf says itself
+      super(cause.nil? ? message : "#{message}: #{Uris.reason_of(cause)}")
     end
   end
 end

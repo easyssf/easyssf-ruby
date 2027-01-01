@@ -15,11 +15,14 @@ module EasySsf
     # Whether local sessions are terminated when a matching event is received and a session
     # terminator is given.
     setting :enabled, :boolean, true
-    # The event types (alias or URI) that terminate the sessions identified by the event's subject
-    # (session id and / or user); +CaepSessionRevoked+ when empty.
+    # Deprecated, removed in 0.11.0: use +event-actions+. The event types (alias or URI) that
+    # terminate the sessions identified by the event's subject (session id and / or user); if
+    # set, it replaces the events mapped to +terminate-session+. An event that logs the user out,
+    # by +user-event-types+ or by its default, keeps doing that.
     setting :session_event_types, :strings
-    # The event types (alias or URI) that terminate all sessions of the user identified by the
-    # event's subject; +CaepCredentialChange+ when empty.
+    # Deprecated, removed in 0.11.0: use +event-actions+. The event types (alias or URI) that
+    # terminate all sessions of the user identified by the event's subject; if set, it replaces
+    # the events mapped to +logout-user+.
     setting :user_event_types, :strings
     # The attributes of the +scim+ subject of a SCIM Event (RFC 9967) and the claim of the
     # logged-in user each is compared with, e.g. <tt>externalId: sub</tt>;

@@ -53,7 +53,9 @@ module EasySsf
         metadata = MetadataResolver.new(issuer, config.transmitter_metadata_url, @client, logger: @log,
                                                                                           authorizer: headers, **calls)
         @log.info do
-          "SSF transmitter: metadata is resolved from #{metadata.metadata_urls.join(", ")} transmitter=#{described}"
+          "SSF transmitter: metadata is resolved from #{metadata.metadata_urls.map do |url|
+            Uris.for_message(url)
+          end.join(", ")} transmitter=#{described}"
         end
         if config.allow_insecure_http
           @log.warn do
@@ -115,7 +117,8 @@ module EasySsf
           clock: @clock, logger: @log, min_rsa_key_size: validation.min_rsa_key_size,
           require_type_header: validation.require_type_header, clock_skew: validation.clock_skew,
           subject_compatibility: config.subject_compatibility, # validated
-          accepted_algorithms: config.effective_accepted_algorithms.map { |algorithm| algorithm.to_s.strip }
+          accepted_algorithms: config.effective_accepted_algorithms.map { |algorithm| algorithm.to_s.strip },
+          policies: Internal.max_age_policies(config, @clock)
         }
         if !Claims.blank?(config.expected_audience)
           options[:expected_audiences] = [config.expected_audience.strip]
@@ -209,13 +212,29 @@ module EasySsf
                 ["#{prefix}oauth2.private-key-jwt.private-key: The private key could not be read: #{reason}"]
         end
 
+        certificate = certificate_of(prefix, jwt)
         options = options.with(client_assertion_algorithm: jwt.algorithm, client_assertion_audience: jwt.audience)
         begin
           ClientCredentialsTokenProvider.with_private_key_jwt(@client, oauth2.token_uri, client_id, key,
-                                                              key_id: jwt.key_id, options: options)
+                                                              key_id: jwt.key_id, certificate: certificate,
+                                                              options: options)
         rescue ArgumentError => e
           raise ConfigurationError, ["#{prefix}oauth2.private-key-jwt: #{e.message}"]
         end
+      end
+
+      # The certificate of the client assertion, +nil+ if none is configured.
+      def certificate_of(prefix, jwt)
+        return nil if Claims.blank?(jwt.certificate)
+
+        EasySsf.load_certificate(jwt.certificate)
+      rescue SystemCallError => e
+        reason = SystemCallError.new(nil, e.errno).message
+        raise ConfigurationError,
+              ["#{prefix}oauth2.private-key-jwt.certificate: The certificate could not be read: #{reason}"]
+      rescue IOError, ArgumentError => e
+        raise ConfigurationError,
+              ["#{prefix}oauth2.private-key-jwt.certificate: The certificate could not be read: #{e.message}"]
       end
 
       def registrar(config, transmitter)
@@ -229,15 +248,16 @@ module EasySsf
                                             logger: @log)
       end
 
-      # The stream the receiver wants at the transmitter, from its configuration.
+      # The stream the receiver wants at the transmitter, from its configuration. The name of an
+      # event family among the events stands for all its event types (EventTypes.resolve_all).
       def desired_stream(config)
         events = config.stream.events_requested
         description = config.stream.description
         if config.delivery.equal?(DeliveryMethod::POLL)
-          return StreamConfiguration.poll(events_requested: events, description: description)
+          return StreamRequest.poll(events_requested: events, description: description)
         end
 
-        StreamConfiguration.push(
+        StreamRequest.push(
           config.push.delivery_endpoint_url, # validated
           authorization_header: config.push.expected_auth_header&.strip, events_requested: events,
           description: description
