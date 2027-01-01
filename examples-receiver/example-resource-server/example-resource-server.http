@@ -3,7 +3,7 @@
 # call the API again and watch the access token being rejected within seconds. Run them in order;
 # the response handlers keep the tokens in client.global.
 #
-# Needs the Keycloak of examples/keycloak (docker compose up) and `bundle exec bin/resource-server`
+# Needs the Keycloak of examples-receiver/keycloak (docker compose up) and `bundle exec bin/resource-server`
 # (or `bundle exec bin/resource-server --poll`). The hosts come from http-client.env.json, environment
 # "local".
 

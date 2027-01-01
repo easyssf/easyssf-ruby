@@ -25,10 +25,10 @@ application only consumes its tokens.
 
 ## Run
 
-Ruby 3.3 or later. Start the Keycloak of [`examples/keycloak`](../keycloak) first:
+Ruby 3.3 or later. Start the Keycloak of [`examples-receiver/keycloak`](../keycloak) first:
 
 ```sh
-cd examples/keycloak
+cd examples-receiver/keycloak
 docker compose up
 ```
 

@@ -46,11 +46,11 @@ tests). Python's `oauth2` functions are module functions of `Transmitting::OAuth
 managers (`sending` for `send`), a `TokenIntrospector` is anything that responds to `call`, and
 `Transmitting.as_system` holds for the thread.
 
-`examples/` holds three applications on Sinatra and Puma, each with a Gemfile of its own that
-takes the gems from their directories, and `examples/keycloak`, the compose setup with the
+`examples-receiver/` holds three applications on Sinatra and Puma, each with a Gemfile of its own that
+takes the gems from their directories, and `examples-receiver/keycloak`, the compose setup with the
 `ssf-demo` realm shared with the other repositories: `example-resource-server` (port of the Python
 example), `example-oidc-client` and `example-scim-provisioning` (ports of the Go and Java ones).
-Their tests run in-process against `TestTransmitter` (`cd examples/<name> && bundle exec rake test`).
+Their tests run in-process against `TestTransmitter` (`cd examples-receiver/<name> && bundle exec rake test`).
 
 Not ported yet: the SQL stores (core, receiver and transmitter) and the example application of
 the transmitter; a Rails integration (a railtie; `easy_ssf/rack` covers what

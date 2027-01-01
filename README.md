@@ -1510,15 +1510,15 @@ assertion, as Microsoft Entra ID does.
 
 ## Examples
 
-[`examples/`](examples/README.md) holds the ports of the Spring Boot examples, each with a README of its
-own, against the Keycloak of [`examples/keycloak`](examples/keycloak) (Keycloak 26.8.3 with the
+[`examples-receiver/`](examples-receiver/README.md) holds the ports of the Spring Boot examples, each with a README of its
+own, against the Keycloak of [`examples-receiver/keycloak`](examples-receiver/keycloak) (Keycloak 26.8.3 with the
 `ssf-demo` realm of the other repositories, in Docker Compose):
 
 | Example | |
 |---|---|
-| [`examples/example-resource-server`](examples/example-resource-server) | A resource server that rejects the access tokens of revoked sessions. |
-| [`examples/example-oidc-client`](examples/example-oidc-client) | An OIDC web application that ends its local session when the session at the identity provider is revoked. |
-| [`examples/example-scim-provisioning`](examples/example-scim-provisioning) | A directory mirrored from SCIM Events. |
+| [`examples-receiver/example-resource-server`](examples-receiver/example-resource-server) | A resource server that rejects the access tokens of revoked sessions. |
+| [`examples-receiver/example-oidc-client`](examples-receiver/example-oidc-client) | An OIDC web application that ends its local session when the session at the identity provider is revoked. |
+| [`examples-receiver/example-scim-provisioning`](examples-receiver/example-scim-provisioning) | A directory mirrored from SCIM Events. |
 
 ## Compatibility with the other ports
 

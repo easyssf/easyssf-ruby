@@ -23,7 +23,7 @@ updates:
         update-types: ["minor", "patch"]
 
   - package-ecosystem: bundler
-    directories: ["/examples/*"]
+    directories: ["/examples-receiver/*", "/examples-transmitter/*"]
     schedule:
       interval: weekly
       day: monday
@@ -32,7 +32,7 @@ updates:
         update-types: ["minor", "patch"]
 
   - package-ecosystem: docker-compose
-    directory: /examples/keycloak
+    directory: /examples-receiver/keycloak
     schedule:
       interval: weekly
       day: monday

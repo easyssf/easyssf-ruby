@@ -209,7 +209,7 @@ as an argument.**
   as before, and do not count for a revocation of the same subject that follows.
 - `Transmitter#stop` stops the stream registrar whatever the poller did; a failure of the poller
   is raised after.
-- `examples/example-oidc-client`: `Sessions#terminate_sessions` takes the issuers and matches
+- `examples-receiver/example-oidc-client`: `Sessions#terminate_sessions` takes the issuers and matches
   with `EasySsf.subject_matches_within?`.
 - `easyssf-test`: the token endpoint of the `TestTransmitter` answers a wrong grant of an
   authenticated client with `400` and `unsupported_grant_type` (was `401`), and a client it

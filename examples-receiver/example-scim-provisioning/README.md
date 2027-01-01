@@ -43,7 +43,7 @@ from the service provider; the example has no such provider to ask and logs the 
 Ruby 3.3 or later.
 
 ```sh
-cd examples/example-scim-provisioning
+cd examples-receiver/example-scim-provisioning
 bundle install
 bundle exec bin/scim-provisioning                 # plays the life of two users
 bundle exec bin/scim-provisioning --no-autoplay   # starts with an empty directory

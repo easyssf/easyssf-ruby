@@ -13,7 +13,7 @@ require_relative "resource_server/api"
 # A resource server: every request to the API needs an access token of the identity provider.
 # The SSF receiver adds the push endpoint and rejects the access tokens of sessions the identity
 # provider revoked. The identity provider is both the issuer of the access tokens and the SSF
-# transmitter; the defaults fit the Keycloak of <tt>examples/keycloak</tt>. The port of the Spring
+# transmitter; the defaults fit the Keycloak of <tt>examples-receiver/keycloak</tt>. The port of the Spring
 # Boot +example-resource-server+ after the Python example.
 #
 #   bundle exec bin/resource-server          # PUSH stream of the client example-resource-server
@@ -25,10 +25,10 @@ require_relative "resource_server/api"
 # file holds the constants and the functions of the module: the configuration, the receiver and
 # the Rack application that serves the push endpoint and the Api. The application registers its
 # own stream on startup with the client credentials of its OAuth2 client, the transmitter assigns
-# the audience; the defaults are the clients of the realm in <tt>examples/keycloak</tt>, as in the
+# the audience; the defaults are the clients of the realm in <tt>examples-receiver/keycloak</tt>, as in the
 # +config.py+ of the Python example and the +application.yaml+ of the Java one.
 module ResourceServer
-  # The Keycloak realm of <tt>examples/keycloak</tt>, the issuer of the access tokens and the SSF
+  # The Keycloak realm of <tt>examples-receiver/keycloak</tt>, the issuer of the access tokens and the SSF
   # transmitter.
   DEFAULT_ISSUER = "http://localhost:8080/realms/ssf-demo"
 

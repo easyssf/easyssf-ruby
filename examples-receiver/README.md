@@ -23,7 +23,7 @@ client does the authorization code flow itself; neither needs an OAuth provider 
 ## Start Keycloak
 
 ```sh
-cd examples/keycloak
+cd examples-receiver/keycloak
 docker compose up
 ```
 
@@ -43,7 +43,7 @@ stream again (`Using existing SSF stream …`).
 ## Run an example
 
 ```sh
-cd examples/example-resource-server
+cd examples-receiver/example-resource-server
 bundle install
 bundle exec bin/resource-server
 ```
@@ -54,7 +54,7 @@ each example has the walk-through.
 ## Tests
 
 ```sh
-cd examples/example-resource-server
+cd examples-receiver/example-resource-server
 bundle exec rake test
 ```
 

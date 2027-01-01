@@ -33,11 +33,11 @@ Ruby 3.3 or newer, and Docker for Keycloak.
 
 ```sh
 # Keycloak 26.8 with the ssf feature and the ssf-demo realm, on http://localhost:8080
-cd examples/keycloak
+cd examples-receiver/keycloak
 docker compose up
 
 # the application, on http://localhost:8082
-cd examples/example-oidc-client
+cd examples-receiver/example-oidc-client
 bundle install
 bundle exec bin/oidc-client
 ```
