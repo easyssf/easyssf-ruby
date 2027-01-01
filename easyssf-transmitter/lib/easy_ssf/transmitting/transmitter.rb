@@ -97,6 +97,7 @@ module EasySsf
         @metrics = metrics || NoopTransmitterMetrics.new
         @observations = observations || NoopTransmitterObservations.new
         @lock = lock || LOCAL_LOCK
+        @lock_wait = LOCK_WAIT
         @secrets = secret_store || PlainSecretStore.new
         @authorizer = authorizer
         @clock = clock || -> { Time.now.utc }
@@ -532,7 +533,7 @@ module EasySsf
       def changing_streams
         name = Transmitting.streams_lock_name(issuer)
         holder = SecureRandom.hex(16)
-        deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + LOCK_WAIT
+        deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + @lock_wait
         until @lock.try_acquire(name, holder, LOCK_LEASE)
           if Process.clock_gettime(Process::CLOCK_MONOTONIC) >= deadline
             raise StreamManagementError.new(409, "conflict",

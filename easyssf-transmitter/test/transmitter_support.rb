@@ -119,11 +119,11 @@ module TransmitterSupport
   def new_fixture(issuer: ISSUER, transmitter: {}, registrations: [], cors_enabled: true, **settings)
     clock = EasySsf::Testing::ManualClock.new
     pusher = ScriptedPusher.new
-    parts = { registrations: InMemoryReceiverRegistrationStore.new }.merge(transmitter)
+    parts = { registrations: InMemoryReceiverRegistrationStore.new, logger: quiet }.merge(transmitter)
     registrations.each { |registration| parts[:registrations].save(issuer, registration) }
     built = Transmitter.new(
       Settings.new(issuer, events_supported: EVENTS, **settings), parts.delete(:signer) || signer,
-      pusher: pusher, outbox_settings: OutboxSettings.new(interval: 3600), clock: clock, logger: quiet, **parts
+      pusher: pusher, outbox_settings: OutboxSettings.new(interval: 3600), clock: clock, **parts
     )
     Fixture.new(built, Endpoints.new(built, authenticator, cors_enabled: cors_enabled, logger: quiet), pusher, clock)
   end

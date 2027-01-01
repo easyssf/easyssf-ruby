@@ -34,7 +34,8 @@ module EasySsf
           document = jwk_set.is_a?(String) ? JSON.parse(jwk_set) : jwk_set
         rescue JSON::ParserError
           # the parser quotes what it stumbled over, which may be a part of a private key
-          raise ArgumentError, "the JWK Set is no JSON"
+          # without the cause: what the parser says quotes the text, which has the private key
+          raise ArgumentError, "the JWK Set is no JSON", cause: nil
         end
         entries = document.is_a?(Hash) ? (document["keys"] || document[:keys]) : nil
         unless entries.is_a?(Array) && entries.all?(Hash)
@@ -54,7 +55,7 @@ module EasySsf
         begin
           key = JWT::JWK.new(jwk).signing_key
         rescue StandardError
-          raise ArgumentError, "the private key #{name} of the JWK Set is no key that can be read"
+          raise ArgumentError, "the private key #{name} of the JWK Set is no key that can be read", cause: nil
         end
         Signing::Signer.new(key, key_id: key_id, algorithm: jwk["alg"].is_a?(String) ? jwk["alg"] : nil)
       end
@@ -185,7 +186,7 @@ module EasySsf
 
           JWT::JWK.new(public).verify_key
         rescue StandardError
-          raise ArgumentError, "the published key #{key_id} is no JWK with a public part"
+          raise ArgumentError, "the published key #{key_id} is no JWK with a public part", cause: nil
         end
         operations = public["key_ops"]
         if jwk.key?("d") && operations.is_a?(Array)
