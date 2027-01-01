@@ -1557,7 +1557,7 @@ What the Java and Python libraries have and this port does not:
 
 - A transmitter that is published: this is a receiver library. `EasySsf.new_set` and
   `EasySsf::Signing` make and sign SETs for tests and small senders.
-  [`easyssf-transmitter`](easyssf-transmitter) is a minimal transmitter in memory, a proof of
+  [`easyssf-transmitter`](easyssf-transmitter) is a transmitter in memory, a proof of
   concept that is built and tested with the project and **not published**: it exists to use the
   types of `easyssf-core` from the producing side and to test the receiver against something
   real, and its API may change in any release.

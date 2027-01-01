@@ -34,13 +34,17 @@ module. Gems, in dependency order:
 | `easyssf-test` | `easy_ssf/testing` | `EasySsf::Testing::TestTransmitter`: signs SETs, serves metadata and JWK Set, issues tokens (to a client with a secret, `private_key_jwt`, a client assertion or a certificate), emulates stream management and the poll endpoint, in-process through a Faraday adapter, over TLS on a loopback port for mutual TLS (`start_tls`, `new_tls_identity`); `eventually`, `during`, `ManualClock`, signing helpers | Python `easyssf-test` | core, jwt, faraday |
 
 `easyssf-transmitter` (`easy_ssf/transmitting`, module `EasySsf::Transmitting`) is a fourth gem
-that is **not published**: a minimal transmitter in memory, a proof of concept as in the Java and
+that is **not published**: a transmitter in memory, a proof of concept as in the Java and
 Python repositories. It depends on core, jwt and faraday, and neither core nor receiver depends on
 it; its tests use `easyssf-test` and, for the end-to-end tests, `easyssf-receiver`.
 `rake test` runs its tests with the others, `rake build` leaves it out. The module is not
 `EasySsf::Transmitter`, which is the receiver's class for a transmitter it listens to. Port from
-`../easyssf-python/easyssf-transmitter`, only what its README here lists; the rest (registrations,
-mapping, the legacy profile, DPoP, metrics, SQL stores) is not ported.
+`../easyssf-python/easyssf-transmitter`, module by module and test by test; everything but its
+SQL stores is ported (`sql.py`, `test_sql_stores.py`, and the database backends of the other
+tests). Python's `oauth2` functions are module functions of `Transmitting::OAuth2`
+(`o_auth2.rb`), `TransmitterObservations` has methods with a block where Python has context
+managers (`sending` for `send`), a `TokenIntrospector` is anything that responds to `call`, and
+`Transmitting.as_system` holds for the thread.
 
 `examples/` holds three applications on Sinatra and Puma, each with a Gemfile of its own that
 takes the gems from their directories, and `examples/keycloak`, the compose setup with the
@@ -48,8 +52,9 @@ takes the gems from their directories, and `examples/keycloak`, the compose setu
 example), `example-oidc-client` and `example-scim-provisioning` (ports of the Go and Java ones).
 Their tests run in-process against `TestTransmitter` (`cd examples/<name> && bundle exec rake test`).
 
-Not ported yet: most of the transmitter, see above; a Rails integration (a railtie; `easy_ssf/rack` covers what
-`easyssf-receiver-fastapi` does), the SQL stores, the conformance harness, Ed25519 keys.
+Not ported yet: the SQL stores (core, receiver and transmitter) and the example application of
+the transmitter; a Rails integration (a railtie; `easy_ssf/rack` covers what
+`easyssf-receiver-fastapi` does), the conformance harness, Ed25519 keys.
 
 ## Build and test
 

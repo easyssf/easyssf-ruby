@@ -222,7 +222,14 @@ as an argument.**
   the Java and Python repositories: transmitter metadata with CORS for the public documents,
   stream management read with the strict parser of the core, verification, receivers
   authenticated by a fixed bearer token or a JWT access token (RFC 9068) with read or manage
-  access, and poll and push delivery of signed SETs through an outbox, everything in memory. A
+  access, and poll and push delivery of signed SETs through an outbox, everything in memory.
+  With what the Python transmitter has besides, but for its stores in a database: receiver
+  registrations (`ReceiverRegistration`), subject and event mapping, the legacy profile of the
+  drafts before SSF 1.0, verification after creation, an inactivity timeout, a key that changes
+  while the transmitter runs (`SigningKeys`), a `SecretStore` for the header of pushes, the lock
+  of the streams as a `TransmitterLock`, metrics and observations, the administration of streams
+  and outbox behind an authorizer, access tokens that are bound to a certificate (RFC 8705) or a
+  key (DPoP, RFC 9449), and token introspection (RFC 7662). A
   SET queued for a stream before it was disabled is not delivered after it is enabled again, a SET
   published in a transaction is pushed after its commit, and the transmitter calls out to `https`
   only. It exists to use the types of `easyssf-core` from the producing side before 1.0 and to
