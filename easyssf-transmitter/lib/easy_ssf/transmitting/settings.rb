@@ -17,6 +17,14 @@ module EasySsf
       # less one, which is what a +TEXT+ column holds on MySQL and MariaDB, as in the other
       # ports, and well below what a receiver takes in a push.
       DEFAULT_MAX_SET_SIZE = 65_535
+      # Where the legacy metadata is published, before the path of the issuer.
+      SSE_WELL_KNOWN_PATH = "/.well-known/sse-configuration"
+      # The stream of a receiver that went quiet is paused.
+      INACTIVITY_PAUSE = "pause"
+      # The stream of a receiver that went quiet is disabled.
+      INACTIVITY_DISABLE = "disable"
+      # The stream of a receiver that went quiet is deleted.
+      INACTIVITY_DELETE = "delete"
 
       # The issuer, an +https+ URL (+http+ on a loopback address), without a slash at its end.
       # The endpoints are below it, the metadata at <tt>/.well-known/ssf-configuration</tt>
@@ -48,6 +56,26 @@ module EasySsf
       # Gives a receiver a stream that is pushed to and one it polls, with different event
       # types, in place of one stream.
       attr_reader :stream_per_delivery_method
+      # The versions of the protocol the transmitter speaks (Profile values), SSF 1.0 by default.
+      # With Profile::SSE_CAEP it publishes the legacy metadata as well (#sse_metadata), and the
+      # receivers that are registered with that profile get streams and SETs of that shape.
+      attr_reader :profiles
+      # Whether a stream gets a verification event when it was created, which nobody asked for
+      # and which has no +state+ (SSF 1.0, section 8.1.4).
+      attr_reader :verify_stream_after_creation
+      # How long a pushed stream waits for that event, in seconds, so that it does not arrive
+      # before the answer that tells the receiver its stream; a polled stream has it from the
+      # start.
+      attr_reader :verify_stream_after_creation_delay
+      # How long a receiver may stay away, in seconds, which a stream tells it as
+      # +inactivity_timeout+ (section 8.1.1); the transmitter acts when it does, see
+      # #inactivity_action. Activity is a request of the receiver for the stream: a poll, or a
+      # call to the stream management API. +nil+, the default, for no timeout.
+      attr_reader :inactivity_timeout
+      # What becomes of the stream of a receiver that went quiet: +pause+, the default,
+      # +disable+ or +delete+. A receiver whose stream was paused or disabled is told with a
+      # stream updated event.
+      attr_reader :inactivity_action
 
       # +issuer+ is the issuer. +events_supported+ are the event types a stream can deliver, by
       # alias or URI, and the name of an event family for all its event types; those of CAEP,
@@ -56,14 +84,24 @@ module EasySsf
       # the name of the receiver if +nil+. The others are the readers of this class.
       #
       # Raises ArgumentError if the issuer is refused by Transmitting.check_issuer, a delivery
-      # method is missing, +default_subjects+ is neither +ALL+ nor +NONE+, an event type is
-      # none, or a pattern of +insecure_push_endpoint_urls+ is none.
+      # method or a profile is missing, +default_subjects+ is neither +ALL+ nor +NONE+,
+      # +inactivity_action+ is none of the three, an event type is none, or a pattern of
+      # +insecure_push_endpoint_urls+ is none.
       def initialize(issuer, events_supported: nil, delivery_methods: [DeliveryMethod::PUSH, DeliveryMethod::POLL],
                      default_subjects: DEFAULT_SUBJECTS_ALL, subject_management_enabled: true,
                      authorization_schemes: ["urn:ietf:rfc:6750"], audience: nil, max_poll_events: 100,
                      max_set_size: DEFAULT_MAX_SET_SIZE, min_verification_interval: 60,
-                     insecure_push_endpoint_urls: [], stream_per_delivery_method: false)
+                     insecure_push_endpoint_urls: [], stream_per_delivery_method: false,
+                     profiles: [Profile::SSF_1_0], verify_stream_after_creation: false,
+                     verify_stream_after_creation_delay: 1.5, inactivity_timeout: nil,
+                     inactivity_action: INACTIVITY_PAUSE)
         Transmitting.check_issuer(issuer)
+        @profiles = profiles.map { |profile| Profile.of(profile) }.uniq.freeze
+        raise ArgumentError, "a transmitter speaks at least one profile" if @profiles.empty?
+        unless [INACTIVITY_PAUSE, INACTIVITY_DISABLE, INACTIVITY_DELETE].include?(inactivity_action)
+          raise ArgumentError, "inactivity_action must be pause, disable or delete"
+        end
+
         @delivery_methods = delivery_methods.map { |method| DeliveryMethod.of(method) }.uniq.freeze
         raise ArgumentError, "a transmitter offers at least one delivery method" if @delivery_methods.empty?
         unless [DEFAULT_SUBJECTS_ALL, DEFAULT_SUBJECTS_NONE].include?(default_subjects)
@@ -84,6 +122,10 @@ module EasySsf
         @min_verification_interval = min_verification_interval
         @insecure_push_endpoint_urls = insecure_push_endpoint_urls.to_a.dup.freeze
         @stream_per_delivery_method = stream_per_delivery_method ? true : false
+        @verify_stream_after_creation = verify_stream_after_creation ? true : false
+        @verify_stream_after_creation_delay = verify_stream_after_creation_delay
+        @inactivity_timeout = inactivity_timeout
+        @inactivity_action = inactivity_action
         freeze
       end
 
@@ -99,6 +141,30 @@ module EasySsf
       def metadata_url
         origin, path = %r{\A([^:]+://[^/]*)(.*)\z}.match(@issuer).captures
         "#{origin}/.well-known/ssf-configuration#{path}"
+      end
+
+      # Where the legacy metadata is published by a transmitter that speaks the legacy profile:
+      # <tt>/.well-known/sse-configuration</tt> between the host and the path of the issuer.
+      def sse_metadata_url
+        origin, path = %r{\A([^:]+://[^/]*)(.*)\z}.match(@issuer).captures
+        "#{origin}#{SSE_WELL_KNOWN_PATH}#{path}"
+      end
+
+      # Whether the transmitter has receivers of the drafts before SSF 1.0.
+      def speaks_legacy_profile?
+        @profiles.include?(Profile::SSE_CAEP)
+      end
+
+      # The transmitter metadata of the legacy profile (a Hash), +nil+ for a transmitter that
+      # does not speak it: the metadata of SSF 1.0 without what the drafts did not have, with the
+      # same endpoints, so that a receiver of either profile calls the same transmitter. It
+      # leaves out +spec_version+, +status_endpoint+, +authorization_schemes+ and
+      # +default_subjects+, and names the delivery methods as the drafts did.
+      def sse_metadata
+        return nil unless speaks_legacy_profile?
+
+        metadata.claims.except("spec_version", "status_endpoint", "authorization_schemes", "default_subjects")
+                .merge("delivery_methods_supported" => @delivery_methods.map(&:legacy_uri))
       end
 
       # Where the JWK Set is published.

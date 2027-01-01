@@ -18,14 +18,19 @@ module EasySsf
     #                the stream its publisher read, and one of an earlier generation is dropped
     #                instead of delivered: a disabled stream keeps nothing for later.
     # +last_verification_at+:: when its receiver last asked for a verification.
+    # +last_activity_at+:: when its receiver was last seen, noted where the transmitter has an
+    #                      inactivity timeout.
+    # +attributes+:: attributes of the application.
     Stream = Data.define(:issuer, :stream_id, :receiver, :request, :events_delivered, :created_at, :status, :reason,
-                         :generation, :last_verification_at) do
+                         :generation, :last_verification_at, :last_activity_at, :attributes) do
       def initialize(issuer:, stream_id:, receiver:, request:, events_delivered:, created_at:,
-                     status: StreamState::ENABLED.value, reason: nil, generation: 0, last_verification_at: nil)
+                     status: StreamState::ENABLED.value, reason: nil, generation: 0, last_verification_at: nil,
+                     last_activity_at: nil, attributes: {})
         super(issuer: issuer, stream_id: stream_id, receiver: receiver, request: request,
               events_delivered: events_delivered.to_a.dup.freeze, created_at: created_at,
               status: status.is_a?(StreamState) ? status.value : status, reason: Claims.blank?(reason) ? nil : reason,
-              generation: generation, last_verification_at: last_verification_at)
+              generation: generation, last_verification_at: last_verification_at,
+              last_activity_at: last_activity_at, attributes: attributes.to_h.dup.freeze)
       end
 
       # The status as one of the three values, a StreamState.

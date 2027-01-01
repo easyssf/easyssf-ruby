@@ -25,21 +25,29 @@ module EasySsf
 
       # How long a change of a stream waits for the lock of the streams before it is refused.
       LOCK_WAIT = 10
-      private_constant :LOCK_WAIT
+      # After how long the lock of the streams is free again, whatever became of its holder.
+      LOCK_LEASE = 30
+      # The lock of a process, one for all its transmitters that are given no other.
+      LOCAL_LOCK = LocalTransmitterLock.new
+      private_constant :LOCK_WAIT, :LOCK_LEASE, :LOCAL_LOCK
 
       # What makes this transmitter, a Settings.
       attr_reader :settings
-      # The outbox, an OutboxStore: what waits, what was delivered and what was given up.
+      # The outbox, an OutboxStore, for whoever operates the transmitter.
       attr_reader :outbox
       # The streams, a StreamStore.
       attr_reader :stream_store
+      # What the transmitter knows of its receivers, a ReceiverRegistrationStore.
+      attr_reader :registrations
+      # The keys of the transmitter (SigningKeys), to change the key that signs.
+      attr_reader :signing_keys
 
-      # +settings+ are the Settings; +signer+ signs the SETs, a Signing::Signer, whose public key
-      # is the JWK Set. The parts, all optional:
+      # +settings+ are the Settings; +signer+ signs the SETs, a Signing::Signer or SigningKeys.
+      # The parts, all optional:
       #
       # +http_client+:: the Faraday::Connection SETs are pushed with; a new one with the default
       #                 adapter and no middleware if +nil+. It must not follow redirects.
-      # +streams+, +subjects+, +outbox+:: the stores; in memory if +nil+.
+      # +streams+, +subjects+, +outbox+, +registrations+:: the stores; in memory if +nil+.
       # +outbox_settings+:: the numbers of the outbox, an OutboxSettings.
       # +pusher+:: pushes one SET, a SetPusher; an HttpSetPusher over +http_client+ if +nil+.
       # +push_endpoint_policy+:: says where the transmitter pushes, see PushEndpointPolicy; the
@@ -50,25 +58,51 @@ module EasySsf
       #                  a transaction after the commit and not before. Anything that responds
       #                  to +call+; calls it at once if +nil+, for an application without a
       #                  transaction.
+      # +on_verification+:: is told the Stream a receiver asked a verification for, after the
+      #                     event was queued; a callable.
+      # +subject_mapper+:: says how a receiver knows a subject, a SubjectMapper; every receiver
+      #                    knows a subject as the application does if +nil+.
+      # +event_mapper+, +event_filter+, +subject_matcher+:: callables of the application, see
+      #                                                     MappingContext.
+      # +metrics+:: is told what the transmitter does, a TransmitterMetrics.
+      # +observations+:: lets a tracer follow an event, a TransmitterObservations.
+      # +lock+:: the lock the streams are changed under, a TransmitterLock; one of this process
+      #          if +nil+.
+      # +secret_store+:: keeps the header a receiver wants on its pushes, a SecretStore; with
+      #                  the stream if +nil+.
+      # +authorizer+:: says who may operate the transmitter through #stream_administration and
+      #                #outbox_administration, see ALLOW_ALL.
       # +clock+:: tells the time, a callable that returns a Time.
       # +logger+:: where the transmitter logs; a Logger on +$stderr+ at +WARN+ if +nil+.
       def initialize(settings, signer, http_client: nil, streams: nil, subjects: nil, outbox: nil, outbox_settings: nil,
-                     pusher: nil, push_endpoint_policy: nil, after_commit: nil, clock: nil, logger: nil)
+                     pusher: nil, push_endpoint_policy: nil, registrations: nil, after_commit: nil,
+                     on_verification: nil, subject_mapper: nil, event_mapper: nil, event_filter: nil,
+                     subject_matcher: nil, metrics: nil, observations: nil, lock: nil, secret_store: nil,
+                     authorizer: nil, clock: nil, logger: nil)
         @settings = settings
-        @signer = signer
+        @signing_keys = signer.is_a?(SigningKeys) ? signer : SigningKeys.new(signer)
         @stream_store = streams || InMemoryStreamStore.new
         @subjects = subjects || InMemorySubjectStore.new
         @outbox = outbox || InMemoryOutbox.new
         @outbox_settings = outbox_settings || OutboxSettings.new
         @pusher = pusher || HttpSetPusher.new(http_client || Faraday.new, timeout: @outbox_settings.push_timeout)
         @policy = push_endpoint_policy || PushEndpointPolicy.standard(settings.insecure_push_endpoint_urls)
+        @registrations = registrations || InMemoryReceiverRegistrationStore.new
         @after_commit = after_commit || :call.to_proc
+        @on_verification = on_verification
+        @subject_mapper = subject_mapper || IdentitySubjectMapper.new
+        @event_mapper = event_mapper
+        @event_filter = event_filter
+        @subject_matcher = subject_matcher
+        @metrics = metrics || NoopTransmitterMetrics.new
+        @observations = observations || NoopTransmitterObservations.new
+        @lock = lock || LOCAL_LOCK
+        @secrets = secret_store || PlainSecretStore.new
+        @authorizer = authorizer
         @clock = clock || -> { Time.now.utc }
         @logger = logger || Logger.new($stderr, level: Logger::WARN)
         # what this drainer claims the SETs it pushes with
         @node = SecureRandom.hex(16)
-        # the streams are changed under it
-        @streams_lock = StreamsLock.new
         # one drain at a time
         @draining = Mutex.new
         # guards the run of the drainer and what was queued in a transaction that has not
@@ -90,9 +124,34 @@ module EasySsf
         @settings.metadata.claims
       end
 
-      # The JWK Set with the key the SETs are signed with.
+      # The transmitter metadata of the legacy profile, +nil+ for a transmitter that does not
+      # speak it.
+      def sse_metadata
+        @settings.sse_metadata
+      end
+
+      # The JWK Set with the public key the SETs are signed with, and the keys that are published
+      # besides.
       def jwks
-        { "keys" => [@signer.public_jwk] }
+        @signing_keys.jwk_set
+      end
+
+      # The outbox as whoever operates the transmitter sees it (an OutboxAdministration): what
+      # waits, what was given up, and the means to queue it anew or to remove it.
+      def outbox_administration
+        OutboxAdministration.new(@outbox, issuer, requeued: method(:wake_drainer), clock: @clock,
+                                                  authorizer: @authorizer)
+      end
+
+      # The streams as whoever operates the transmitter sees them (a StreamAdministration): all
+      # of them, and the means to pause, disable, enable, delete and verify one.
+      def stream_administration
+        StreamAdministration.new(self, authorizer: @authorizer)
+      end
+
+      # The registration of a receiver of this transmitter, +nil+ if it is not registered.
+      def receiver_registration(receiver)
+        @registrations.find(issuer, receiver)
       end
 
       # -- the drainer --------------------------------------------------------------------------
@@ -110,6 +169,7 @@ module EasySsf
           return self unless @run.nil?
 
           reconcile_streams
+          @metrics.transmitter_started(issuer, @outbox)
           run = @run = Run.new(nil, false, false)
           run.thread = Thread.new { drain_until_stopped(run) }
           run.thread.name = "easyssf-transmitter-outbox"
@@ -129,8 +189,28 @@ module EasySsf
           end
           stopped
         end
-        run&.thread&.join
+        return nil if run.nil?
+
+        run.thread&.join
+        @metrics.transmitter_stopped(issuer)
         nil
+      end
+
+      # Acts on the streams whose receiver stayed away for the inactivity timeout: pauses,
+      # disables or deletes them, as <tt>Settings#inactivity_action</tt> says, and tells the
+      # receiver of a paused or disabled stream with a stream updated event. A stream that is
+      # paused or disabled already is left as it is. Returns their identifiers.
+      def expire_inactive_streams
+        now = @clock.call
+        action = @settings.inactivity_action
+        @stream_store.all(issuer).filter_map do |stream|
+          timeout = inactivity_timeout(stream.receiver)
+          next if timeout.nil? || now - (stream.last_activity_at || stream.created_at) < timeout
+          next unless expired?(stream, action)
+
+          @logger.info { "The stream #{stream.stream_id} of #{stream.receiver} was inactive: #{action}" }
+          stream.stream_id
+        end
       end
 
       # Whether the drainer runs.
@@ -150,11 +230,27 @@ module EasySsf
         changing_streams do
           request = checked(receiver, parse(body))
           check_one_stream(receiver, request)
+          registration = receiver_registration(receiver)
+          status = registration&.default_stream_status || StreamState::ENABLED
+          now = @clock.call
+          stream_id = SecureRandom.urlsafe_base64(16)
+          events_delivered = delivered(receiver, request)
+          # the stream is kept with what stands for the header of its pushes
+          secret_of = SecretContext.new(issuer: issuer, receiver: receiver, stream_id: stream_id)
+          request, reference = put_away(secret_of, request)
           stream = Stream.new(
-            issuer: issuer, stream_id: SecureRandom.urlsafe_base64(16), receiver: receiver, request: request,
-            events_delivered: delivered(receiver, request), created_at: @clock.call
+            issuer: issuer, stream_id: stream_id, receiver: receiver, request: request,
+            events_delivered: events_delivered, created_at: now, status: status,
+            last_activity_at: inactivity_timeout(receiver).nil? ? nil : now
           )
-          @stream_store.save(stream)
+          begin
+            @stream_store.save(stream)
+          rescue StandardError
+            # no stream, no secret
+            forget(secret_of, reference)
+            raise
+          end
+          verify_after_creation(stream, registration, now)
           configuration(stream)
         end
       end
@@ -176,7 +272,7 @@ module EasySsf
           stream = stream_of(receiver, body["stream_id"])
           check_supplied(stream, body)
           changes = parse(body)
-          changed(stream, stream.request.merge(changes))
+          changed(stream, stream.request.merge(changes), !changes.delivery.nil?)
         end
       end
 
@@ -185,7 +281,7 @@ module EasySsf
         changing_streams do
           stream = stream_of(receiver, body["stream_id"])
           check_supplied(stream, body)
-          changed(stream, parse(body))
+          changed(stream, parse(body), true)
         end
       end
 
@@ -284,16 +380,17 @@ module EasySsf
       # Raises StreamManagementError: 429 with how long to wait if the receiver asked less than
       # +min_verification_interval+ ago.
       def request_verification(receiver, body)
-        changing_streams do
+        stream = changing_streams do
           stream = stream_of(receiver, body["stream_id"])
           state = body["state"]
           raise invalid("state must be a string") unless state.nil? || state.is_a?(String)
-          next if stream.state.equal?(StreamState::DISABLED)
+          next nil if stream.state.equal?(StreamState::DISABLED) && !verifies_regardless?(receiver)
 
           now = @clock.call
-          interval = @settings.min_verification_interval
+          interval = min_verification_interval(receiver)
           last = stream.last_verification_at
           if interval.positive? && !last.nil? && now - last < interval
+            @metrics.verification_refused(issuer, receiver)
             raise StreamManagementError.new(
               429, "too_many_requests", "A verification was asked for less than min_verification_interval ago",
               retry_after: interval - (now - last)
@@ -301,9 +398,12 @@ module EasySsf
           end
           stream = stream.with(last_verification_at: now)
           @stream_store.save(stream)
-          queue(stream, StreamEvent.verification(state), Subjects.opaque(stream.stream_id))
+          queue_verification(stream, state)
           @after_commit.call(method(:wake_drainer))
+          stream
         end
+        # not under the lock: what is told may change a stream itself
+        @on_verification&.call(stream) unless stream.nil?
         nil
       end
 
@@ -313,9 +413,9 @@ module EasySsf
       # Raises KeyError if there is no such stream.
       def verify_stream(stream_id)
         stream = existing(stream_id)
-        return if stream.state.equal?(StreamState::DISABLED)
+        return if stream.state.equal?(StreamState::DISABLED) && !verifies_regardless?(stream.receiver)
 
-        queue(stream, StreamEvent.verification, Subjects.opaque(stream.stream_id))
+        queue_verification(stream, nil)
         @after_commit.call(method(:wake_drainer))
         nil
       end
@@ -348,25 +448,26 @@ module EasySsf
           raise ArgumentError, "the subject of an event must be a subject identifier"
         end
 
-        txn = EasySsf.new_jti if Claims.blank?(txn)
-        queued = []
-        duplicates = []
-        @stream_store.all(issuer).each do |stream|
-          next unless gets?(stream, event, subject)
-
-          jti = Claims.blank?(idempotency_key) ? EasySsf.new_jti : jti_of(idempotency_key, event.event_type, stream)
-          # the SET it was the first time: nothing to sign, and no second event
-          taken = !@outbox.has?(issuer, stream.stream_id, jti) && queue(stream, event, subject, jti: jti, txn: txn)
-          taken ? queued << [stream.stream_id, jti] : duplicates << stream.stream_id
+        @observations.publish(issuer, event.event_type) do
+          txn = EasySsf.new_jti if Claims.blank?(txn)
+          queued = []
+          duplicates = []
+          @stream_store.all(issuer).each do |stream|
+            case publish_to(stream, event, subject, idempotency_key, txn)
+            in [:queued, jti] then queued << [stream.stream_id, jti]
+            in [:duplicate, _] then duplicates << stream.stream_id
+            in [:suppressed, reason] then @metrics.event_suppressed(issuer, stream.receiver, reason)
+            end
+          end
+          unless queued.empty?
+            @mutex.synchronize { @uncommitted.merge(queued) }
+            @after_commit.call(lambda do
+              @mutex.synchronize { @uncommitted.subtract(queued) }
+              wake_drainer
+            end)
+          end
+          Publication.new(txn: txn, queued: queued, duplicates: duplicates)
         end
-        unless queued.empty?
-          @mutex.synchronize { @uncommitted.merge(queued) }
-          @after_commit.call(lambda do
-            @mutex.synchronize { @uncommitted.subtract(queued) }
-            wake_drainer
-          end)
-        end
-        Publication.new(txn: txn, queued: queued, duplicates: duplicates)
       end
 
       # :nodoc:
@@ -385,6 +486,7 @@ module EasySsf
             run.woken = false
           end
           begin
+            expire_inactive_streams
             drain
           rescue StandardError => e # the next tick tries again
             # the words of easyssf, the class of anything else, and no backtrace
@@ -424,19 +526,73 @@ module EasySsf
         StreamManagementError.new(400, ErrorCode::INVALID_REQUEST, description)
       end
 
-      # Holds the lock the streams of this transmitter are changed under. A change that does not
-      # get it in time is refused with 409: the receiver tries again.
+      # Holds the lock the streams of this transmitter are changed under, among the nodes of the
+      # application. A change that does not get it in time is refused with 409: the receiver
+      # tries again.
       def changing_streams
-        unless @streams_lock.acquire(LOCK_WAIT)
-          raise StreamManagementError.new(409, "conflict",
-                                          "The streams of the transmitter are being changed, try again")
+        name = Transmitting.streams_lock_name(issuer)
+        holder = SecureRandom.hex(16)
+        deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + LOCK_WAIT
+        until @lock.try_acquire(name, holder, LOCK_LEASE)
+          if Process.clock_gettime(Process::CLOCK_MONOTONIC) >= deadline
+            raise StreamManagementError.new(409, "conflict",
+                                            "The streams of the transmitter are being changed, try again")
+          end
+          sleep(0.02)
         end
-
         begin
           yield
         ensure
-          @streams_lock.release
+          @lock.release(name, holder)
         end
+      end
+
+      # -- what holds for one receiver ------------------------------------------------------------
+
+      def events_supported(receiver)
+        events = receiver_registration(receiver)&.events
+        events.nil? ? @settings.events_supported : @settings.events_supported & events
+      end
+
+      def audience(receiver)
+        receiver_registration(receiver)&.audience || @settings.audience_of(receiver)
+      end
+
+      def min_verification_interval(receiver)
+        receiver_registration(receiver)&.min_verification_interval || @settings.min_verification_interval
+      end
+
+      def inactivity_timeout(receiver)
+        timeout = receiver_registration(receiver)&.inactivity_timeout || @settings.inactivity_timeout
+        !timeout.nil? && timeout.positive? ? timeout : nil
+      end
+
+      def verifies_regardless?(receiver)
+        receiver_registration(receiver)&.verification_regardless_of_status == true
+      end
+
+      # The profile a receiver is spoken to in: the one of its registration if the transmitter
+      # speaks it. The registration of a receiver may say the drafts where the transmitter does
+      # not speak them, one that is kept in a store and outlives a change of the settings for
+      # instance; a transmitter of SSF 1.0 alone sends no SET without +sub_id+, whatever the
+      # registration says.
+      def profile_of(registration)
+        profile = registration&.profile
+        @settings.profiles.include?(profile) ? profile : Profile::SSF_1_0
+      end
+
+      # What becomes of the stream of a receiver that went quiet; whether anything did.
+      def expired?(stream, action)
+        if action == Settings::INACTIVITY_DELETE
+          changing_streams { delete(stream) }
+        elsif stream.state.equal?(StreamState::ENABLED) ||
+              (action == Settings::INACTIVITY_DISABLE && stream.state.equal?(StreamState::PAUSED))
+          state = action == Settings::INACTIVITY_DISABLE ? StreamState::DISABLED : StreamState::PAUSED
+          set_status(stream.stream_id, state, reason: "The receiver was inactive")
+        else
+          return false
+        end
+        true
       end
 
       def parse(body)
@@ -448,11 +604,13 @@ module EasySsf
       def configuration(stream)
         delivery = stream.request.delivery
         delivery = delivery.with_endpoint_url(@settings.poll_url(stream.stream_id)) if delivery.poll?
-        interval = @settings.min_verification_interval
+        interval = min_verification_interval(stream.receiver)
         StreamConfiguration.of(
-          stream.request, stream_id: stream.stream_id, issuer: issuer, audience: @settings.audience_of(stream.receiver),
-                          events_supported: @settings.events_supported, events_delivered: stream.events_delivered,
-                          delivery: delivery, min_verification_interval: interval.positive? ? interval : nil
+          stream.request, stream_id: stream.stream_id, issuer: issuer, audience: audience(stream.receiver),
+                          events_supported: events_supported(stream.receiver),
+                          events_delivered: stream.events_delivered, delivery: delivery,
+                          min_verification_interval: interval.positive? ? interval : nil,
+                          inactivity_timeout: inactivity_timeout(stream.receiver)
         )
       end
 
@@ -465,9 +623,22 @@ module EasySsf
 
         stream = @stream_store.find(issuer, stream_id)
         # a stream of another receiver is none of this one's: it does not learn that it exists
-        return stream unless stream.nil? || stream.receiver != receiver
+        return seen(stream) unless stream.nil? || stream.receiver != receiver
 
         raise StreamManagementError.new(404, "not_found", "There is no such stream")
+      end
+
+      # Notes that the receiver of a stream was there, where the transmitter has an inactivity
+      # timeout: at most once in a tenth of it, so that a receiver that polls every second does
+      # not make the store write every second.
+      def seen(stream)
+        timeout = inactivity_timeout(stream.receiver)
+        return stream if timeout.nil?
+
+        now = @clock.call
+        return stream if !stream.last_activity_at.nil? && now - stream.last_activity_at < timeout / 10.0
+
+        stream.with(last_activity_at: now).tap { |noted| @stream_store.save(noted) }
       end
 
       def existing(stream_id)
@@ -478,18 +649,23 @@ module EasySsf
       def checked(receiver, request)
         delivery = request.delivery || StreamDelivery.poll
         method = delivery.delivery_method
+        registration = receiver_registration(receiver)
         offered = @settings.delivery_methods
-        # the names of the drafts before SSF 1.0 are for receivers of the drafts, which this
-        # proof of concept does not speak to
-        if method.nil? || !offered.include?(method) || delivery.legacy_method?
+        offered &= registration.delivery_methods unless registration&.delivery_methods.nil?
+        if method.nil? || !offered.include?(method)
+          raise invalid("delivery.method #{Unicode.storable(delivery.method)[0, 200]} is not supported")
+        end
+        # the names of the drafts, for receivers of the drafts
+        if delivery.legacy_method? && !profile_of(registration).equal?(Profile::SSE_CAEP)
           raise invalid("delivery.method must be one of #{offered.map(&:uri).join(", ")}")
         end
 
         if method.push?
-          refusal = @policy.call(delivery.endpoint_url, receiver)
+          refusal = push_refusal(delivery.endpoint_url, receiver)
           raise invalid(refusal) unless refusal.nil?
         else
-          # the poll endpoint is the transmitter's to say
+          # the poll endpoint is the transmitter's to say; the name the receiver used for the
+          # method is the name it gets back
           delivery = StreamDelivery.new(delivery.method)
         end
         # as sent: the name of an event family is no event type from a peer
@@ -497,10 +673,73 @@ module EasySsf
                               description: request.description)
       end
 
+      # Why the transmitter does not push to the URL, +nil+ if it does: the policy, and the
+      # patterns of the registration of the receiver if it has any.
+      def push_refusal(endpoint_url, receiver)
+        refusal = @policy.call(endpoint_url, receiver)
+        return refusal unless refusal.nil?
+
+        registration = receiver_registration(receiver)
+        return nil if registration.nil? || registration.may_be_pushed_to?(endpoint_url)
+
+        "delivery.endpoint_url is not one this receiver may be pushed to"
+      end
+
+      # A stream gets a verification event when it was created where the settings or the
+      # registration of its receiver say so: nobody asked for it, so it has no state and does
+      # not count for the interval. A pushed stream gets it after a moment, so that it does not
+      # arrive before the answer that tells the receiver its stream.
+      def verify_after_creation(stream, registration, now)
+        verify = registration&.verify_stream_after_creation
+        verify = @settings.verify_stream_after_creation if verify.nil?
+        return unless verify
+        return if stream.state.equal?(StreamState::DISABLED) && !verifies_regardless?(stream.receiver)
+
+        delay = stream.push? ? @settings.verify_stream_after_creation_delay : 0
+        queue_verification(stream, nil, not_before: delay.positive? ? now + delay : nil)
+        @after_commit.call(method(:wake_drainer))
+      end
+
+      def queue_verification(stream, state, not_before: nil)
+        queue(stream, StreamEvent.verification(state), Subjects.opaque(stream.stream_id),
+              regardless: verifies_regardless?(stream.receiver), not_before: not_before)
+        @metrics.verification_requested(issuer, stream.receiver)
+      end
+
+      # The request with what stands for the header of its pushes in the place of the header,
+      # and that reference; the request as it is and +nil+ if it names no header.
+      def put_away(context, request)
+        delivery = request.delivery
+        header = delivery&.authorization_header
+        return [request, nil] if header.nil?
+
+        reference = @secrets.store(context, header)
+        unless reference.is_a?(String) && !reference.empty?
+          raise ArgumentError, "a secret store must return a reference that is not empty"
+        end
+
+        kept = StreamRequest.as_sent(delivery: delivery.with_authorization_header(reference),
+                                     events_requested: request.events_requested, description: request.description)
+        [kept, reference]
+      end
+
+      # Has a secret removed that no stream needs any more. That it could not be removed changes
+      # nothing for the stream.
+      def forget(context, reference)
+        return if reference.nil?
+
+        @secrets.delete(context, reference)
+      rescue StandardError => e
+        @logger.warn do
+          "Could not remove the secret of stream #{context.stream_id} of receiver #{context.receiver}: " \
+            "#{Uris.type_name(e)}"
+        end
+      end
+
       # The event types a stream would deliver if it were the only one of its receiver: the
       # supported ones among those asked for, all supported ones if none were asked for.
-      def wanted(request)
-        supported = @settings.events_supported
+      def wanted(receiver, request)
+        supported = events_supported(receiver)
         (request.events_requested || supported).select { |event| supported.include?(event) }
       end
 
@@ -508,7 +747,7 @@ module EasySsf
       # receiver delivers already.
       def delivered(receiver, request, stream_id = nil)
         others = @stream_store.of_receiver(issuer, receiver).reject { |other| other.stream_id == stream_id }
-        wanted(request) - others.flat_map(&:events_delivered)
+        wanted(receiver, request) - others.flat_map(&:events_delivered)
       end
 
       def check_one_stream(receiver, request, stream_id = nil)
@@ -527,30 +766,58 @@ module EasySsf
         raise invalid("#{mismatch} is supplied by the transmitter and cannot be changed")
       end
 
-      def changed(stream, request)
+      def changed(stream, request, delivery_named)
         receiver = stream.receiver
         request = checked(receiver, request)
         check_one_stream(receiver, request, stream.stream_id)
-        # the event types it asks for now and did not ask for before are the ones it takes from
-        # the other stream of its receiver
-        asked = (request.events_requested || []) - (stream.request.events_requested || [])
-        delivered = wanted(request)
-        others = @stream_store.of_receiver(issuer, receiver).reject { |other| other.stream_id == stream.stream_id }
-        others = others.filter_map do |other|
-          delivered -= other.events_delivered - asked
-          # and what the other gets: what it asks for and this one does not deliver
-          now = wanted(other.request) - delivered
-          other.with(events_delivered: now) unless now == other.events_delivered
+        secret_of = SecretContext.new(issuer: issuer, receiver: receiver, stream_id: stream.stream_id)
+        # a delivery the request names brings its header, or none; one that is kept is kept with
+        # what stands for its header
+        replaced = reference = nil
+        if delivery_named
+          replaced = stream.request.delivery&.authorization_header
+          request, reference = put_away(secret_of, request)
         end
-        changed = stream.with(request: request, events_delivered: delivered)
-        @stream_store.save(changed)
-        others.each { |other| @stream_store.save(other) }
+        begin
+          changed, others = with_the_event_types_shared(stream, request)
+          @stream_store.save(changed)
+        rescue StandardError
+          # the stream stays as it was, with the secret it had
+          forget(secret_of, reference) unless reference == replaced
+          raise
+        end
+        others.each do |other|
+          @stream_store.save(other)
+          @logger.info do
+            "Stream #{other.stream_id} of receiver #{receiver} delivers #{other.events_delivered.length} event " \
+              "type(s) now, after its other stream was changed"
+          end
+        end
+        forget(secret_of, replaced) unless replaced == reference
         if stream.push? != changed.push?
           # what waits was queued for the other way of delivery
           move_waiting(changed)
           @after_commit.call(method(:wake_drainer))
         end
         configuration(changed)
+      end
+
+      # The stream with the request, and the other streams of its receiver that deliver other
+      # event types now.
+      def with_the_event_types_shared(stream, request)
+        receiver = stream.receiver
+        # the event types it asks for now and did not ask for before are the ones it takes from
+        # the other stream of its receiver
+        asked = (request.events_requested || []) - (stream.request.events_requested || [])
+        delivered = wanted(receiver, request)
+        others = @stream_store.of_receiver(issuer, receiver).reject { |other| other.stream_id == stream.stream_id }
+        others = others.filter_map do |other|
+          delivered -= other.events_delivered - asked
+          # and what the other gets: what it asks for and this one does not deliver
+          now = wanted(receiver, other.request) - delivered
+          other.with(events_delivered: now) unless now == other.events_delivered
+        end
+        [stream.with(request: request, events_delivered: delivered), others]
       end
 
       def delete(stream)
@@ -562,6 +829,8 @@ module EasySsf
           alone = delivered(stream.receiver, other.request, other.stream_id)
           @stream_store.save(other.with(events_delivered: alone)) unless alone == other.events_delivered
         end
+        forget(SecretContext.new(issuer: issuer, receiver: stream.receiver, stream_id: stream.stream_id),
+               stream.request.delivery&.authorization_header)
       end
 
       # The stream with the status, and what waits for it put right (section 8.1.2): a paused
@@ -607,22 +876,62 @@ module EasySsf
           raise invalid("subject must be a subject identifier")
         end
 
-        [stream, subject]
+        # the subject the application publishes events about, for the one the receiver names: the
+        # streams are asked with that one when an event comes
+        context = MappingContext.new(stream, nil, nil, receiver_registration(stream.receiver), @subject_mapper)
+        own = @subject_mapper.from_receiver(context, subject)
+        # a subject the receiver has no business with is not found (section 8.1.3.2)
+        raise StreamManagementError.new(404, "not_found", "There is no such subject") if own.nil? || own.empty?
+
+        [stream, own]
       end
 
-      # Whether a stream gets an event about a subject: it is not disabled, delivers the event
-      # type, and gets the events of the subject.
-      def gets?(stream, event, subject)
-        !stream.state.equal?(StreamState::DISABLED) && stream.events_delivered.include?(event.event_type) &&
-          wants?(stream, subject)
+      # Why a stream does not get an event about a subject, a SuppressReason; +nil+ if it does.
+      def suppressed(stream, event, subject)
+        return SuppressReason::STREAM_DISABLED if stream.state.equal?(StreamState::DISABLED)
+        return SuppressReason::EVENT_NOT_REQUESTED unless stream.events_delivered.include?(event.event_type)
+        return SuppressReason::SUBJECT unless wants?(stream, subject)
+        return SuppressReason::FILTER unless @event_filter.nil? || @event_filter.call(stream, event.event_type, subject)
+
+        nil
+      end
+
+      # Queues the SET of an event for one stream: <tt>[:queued, jti]</tt>,
+      # <tt>[:duplicate, nil]</tt> for a stream that has the SET already, or
+      # <tt>[:suppressed, reason]</tt>.
+      def publish_to(stream, event, subject, idempotency_key, txn)
+        reason = suppressed(stream, event, subject)
+        return [:suppressed, reason] unless reason.nil?
+
+        context = MappingContext.new(stream, event.event_type, subject, receiver_registration(stream.receiver),
+                                     @subject_mapper)
+        # the subject as this receiver knows it
+        subject_id = @subject_mapper.to_receiver(context, subject)
+        return [:suppressed, SuppressReason::SUBJECT] if subject_id.nil? || subject_id.empty?
+
+        # and what the event says besides, as this receiver gets it
+        payload = @event_mapper.nil? ? event.payload : @event_mapper.call(context, event.payload)
+        return [:suppressed, SuppressReason::FILTER] if payload.nil?
+
+        jti = Claims.blank?(idempotency_key) ? EasySsf.new_jti : jti_of(idempotency_key, event.event_type, stream)
+        # the SET it was the first time: nothing to sign, and no second event
+        duplicate = !Claims.blank?(idempotency_key) && @outbox.has?(issuer, stream.stream_id, jti)
+        if duplicate || !queue(stream, event, subject_id, jti: jti, txn: txn, payload: payload)
+          @metrics.event_suppressed(issuer, stream.receiver, SuppressReason::DUPLICATE) if duplicate
+          return [:duplicate, nil]
+        end
+        [:queued, jti]
       end
 
       # Whether a stream gets the events of a subject: with +default_subjects+ +ALL+ all but the
       # ones its receiver removed, with +NONE+ the ones it added (section 7.1). A registration
-      # counts when it is the subject of the event, or one or some of the members of a complex
-      # subject (section 8.1.3.1).
+      # counts when it is the subject of the event, one or some of the members of a complex
+      # subject (section 8.1.3.1), or what the subject matcher of the application says stands for
+      # the subject.
       def wants?(stream, subject)
-        keys = Transmitting.matching_subjects(subject).map { |matching| Transmitting.subject_key(matching) }
+        matching = Transmitting.matching_subjects(subject)
+        matching += Array(@subject_matcher.call(subject)) unless @subject_matcher.nil?
+        keys = matching.map { |named| Transmitting.subject_key(named) }.uniq
         if @settings.default_subjects == Settings::DEFAULT_SUBJECTS_ALL
           !@subjects.removed?(issuer, stream.stream_id, keys)
         else
@@ -637,17 +946,16 @@ module EasySsf
       end
 
       # Signs the SET of an event for a stream and queues it; whether the outbox took it.
-      def queue(stream, event, subject, jti: nil, txn: nil)
-        # the stream updated event goes out whatever the status is
-        about_stream = event.is_a?(StreamEvent) && event.updated?
+      def queue(stream, event, subject, jti: nil, txn: nil, regardless: false, not_before: nil, payload: nil)
+        # the stream updated event goes out whatever the status is, and so does a verification
+        # event where the registration of the receiver says so
+        about_stream = regardless || (event.is_a?(StreamEvent) && event.updated?)
         now = @clock.call
-        # SSF 1.0, section 4.1.9: a transmitter should set txn, also on the events about a stream
-        claims = EasySsf.new_set(issuer).jti(jti || EasySsf.new_jti).issued_at(now)
-                        .audience(*@settings.audience_of(stream.receiver)).subject(subject)
-                        .txn(txn || EasySsf.new_jti).event(event.event_type, event.payload).claims
-        encoded_set = @signer.sign(claims)
+        claims = claims_of(stream, event, subject, payload || event.payload, jti: jti, txn: txn, now: now)
+        encoded_set = @signing_keys.sign(claims)
         # a JWS in compact serialization is ASCII: its length is its size in bytes
         if encoded_set.bytesize > @settings.max_set_size
+          @metrics.event_suppressed(issuer, stream.receiver, SuppressReason::TOO_LARGE)
           raise ArgumentError,
                 "The SET of the event #{event.event_type} for the stream #{stream.stream_id} is " \
                 "#{encoded_set.bytesize} bytes, more than the #{@settings.max_set_size} a SET of this transmitter " \
@@ -655,15 +963,57 @@ module EasySsf
         end
 
         held = stream.state.equal?(StreamState::PAUSED) && !about_stream
-        @outbox.add(
-          OutboxEntry.new(
-            issuer: issuer, stream_id: stream.stream_id, jti: claims["jti"], encoded_set: encoded_set,
-            push: stream.push?, queued_at: now, generation: stream.generation, about_stream: about_stream,
-            receiver: stream.receiver, event_type: event.event_type,
-            status: held ? EntryStatus::HELD : EntryStatus::PENDING
+        observed = QueuedSet.new(issuer: issuer, receiver: stream.receiver, stream_id: stream.stream_id,
+                                 jti: claims["jti"], event_type: event.event_type)
+        # a tracer hands over what it wants kept with the SET, to link its push to this moment
+        taken = @observations.queued(observed) do |carried|
+          @outbox.add(
+            OutboxEntry.new(
+              issuer: issuer, stream_id: stream.stream_id, jti: claims["jti"], encoded_set: encoded_set,
+              push: stream.push?, queued_at: now, generation: stream.generation, about_stream: about_stream,
+              receiver: stream.receiver, event_type: event.event_type, next_attempt_at: not_before,
+              status: held ? EntryStatus::HELD : EntryStatus::PENDING, trace: Internal.trace_of(carried)
+            )
           )
-        )
+        end
+        if taken
+          @metrics.event_queued(issuer, stream.receiver, stream.push? ? "push" : "poll", event.event_type)
+        else
+          # published at the same moment under the same key: the stream has the SET
+          @metrics.event_suppressed(issuer, stream.receiver, SuppressReason::DUPLICATE)
+        end
+        taken
       end
+
+      # The claims of the SET of an event for a stream, in the shape its receiver reads.
+      def claims_of(stream, event, subject, payload, jti:, txn:, now:)
+        builder = EasySsf.new_set(issuer).jti(jti || EasySsf.new_jti).issued_at(now)
+                         .audience(*audience(stream.receiver))
+        if profile_of(receiver_registration(stream.receiver)).equal?(Profile::SSE_CAEP)
+          # the SET of the drafts before SSF 1.0: no sub_id and no txn, and the subject in the
+          # event
+          payload = payload.merge("subject" => Internal.sse_subject(subject))
+        else
+          # SSF 1.0, section 4.1.9: a transmitter should set txn, also on the events about a
+          # stream
+          builder.subject(subject).txn(txn || EasySsf.new_jti)
+        end
+        builder.event(event.event_type, payload).claims
+      end
+    end
+  end
+
+  # Private helpers of the transmitter, not API.
+  module Internal
+    # What a tracer handed over, as names and values that are Strings.
+    def self.trace_of(carried)
+      (carried || {}).select { |name, value| name.is_a?(String) && value.is_a?(String) }
+    end
+
+    # The subject of an event of the legacy profile: the members of a complex subject side by
+    # side, and a simple subject as the +user+.
+    def self.sse_subject(subject)
+      subject["format"] == Format::COMPLEX ? subject.except("format") : { "user" => subject }
     end
   end
 end

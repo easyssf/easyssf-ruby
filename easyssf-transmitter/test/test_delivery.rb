@@ -537,9 +537,10 @@ class TransmitterDeliveryTest < Minitest::Test
 
     assert_equal 1, fixture.pusher.pushed.length
     make_polled(stream_id)
-    lock = transmitter.instance_variable_get(:@streams_lock)
+    lock = transmitter.instance_variable_get(:@lock)
+    name = Transmitting.streams_lock_name(ISSUER)
 
-    assert lock.try_acquire
+    assert lock.try_acquire(name, "another node", 30)
     begin
       fixture.clock.advance(60)
       transmitter.drain
@@ -556,7 +557,8 @@ class TransmitterDeliveryTest < Minitest::Test
 
       assert_equal entry, transmitter.outbox.find(ISSUER, stream_id, jti)
     ensure
-      lock.release
+      # the lock of a process is one for all its transmitters, the ones of the next test included
+      lock.release(name, "another node")
     end
     fixture.clock.advance(1)
     transmitter.drain
@@ -569,8 +571,8 @@ class TransmitterDeliveryTest < Minitest::Test
     assert_empty transmitter.outbox.all(ISSUER, EntryStatus::DEAD_LETTER)
     assert_equal [jti], fixture.poll(stream_id)["sets"].keys
     # the lock is given back
-    assert lock.try_acquire
-    lock.release
+    assert lock.try_acquire(name, "another node", 30)
+    lock.release(name, "another node")
   end
 
   def test_set_whose_push_fails_after_its_stream_became_polled_is_handed_over_and_not_tried_again

@@ -12,7 +12,14 @@ module EasySsf
       HAND_OVER_DELAY = 5
       # How often a poll reads again for the places that SETs of an earlier generation took.
       MAX_POLL_READS = 3
-      private_constant :HAND_OVER_DELAY, :MAX_POLL_READS
+      # What a TransmitterMetrics is told of a push, by what became of it.
+      PUSH_METRIC = {
+        PushOutcome::DELIVERED => PushMetricOutcome::DELIVERED,
+        PushOutcome::REFUSED => PushMetricOutcome::REFUSED,
+        PushOutcome::RETRY_AFTER => PushMetricOutcome::DEFERRED,
+        PushOutcome::FAILED => PushMetricOutcome::RETRY
+      }.freeze
+      private_constant :HAND_OVER_DELAY, :MAX_POLL_READS, :PUSH_METRIC
 
       # Pushes the SETs that are due, one per request and the SETs of one stream in the order
       # they were queued, and records what became of each. After a failure the other SETs of
@@ -49,7 +56,7 @@ module EasySsf
         raise StreamManagementError.new(404, "not_found", "The stream is not polled") if stream.push?
 
         now = @clock.call
-        settle(stream, body, now)
+        acknowledged, rejected = settle(stream, body, now)
         max_events = body.fetch("maxEvents", @settings.max_poll_events)
         raise invalid("maxEvents must be a number, 0 or more") unless max_events.is_a?(Integer) && !max_events.negative?
 
@@ -75,6 +82,7 @@ module EasySsf
         end
         # what was dropped in the last read may have left places: the receiver asks again
         more ||= waiting(stream.stream_id).length > limit if dropped
+        @metrics.polled(issuer, stream.receiver, sets.length, acknowledged, rejected)
         { "sets" => sets, "moreAvailable" => more }
       end
 
@@ -82,6 +90,7 @@ module EasySsf
 
       def give_up(entry, cause, error, now)
         @outbox.save(entry.with(status: EntryStatus::DEAD_LETTER, cause: cause, last_error: error, settled_at: now))
+        @metrics.dead_lettered(issuer, entry.receiver, entry.push ? "push" : "poll", cause.to_s)
         @logger.warn do
           "Gave up the SET #{entry.jti} of stream #{entry.stream_id}: #{error} cause=#{cause}"
         end
@@ -132,7 +141,9 @@ module EasySsf
       end
 
       def put_right_what_waits(stream_id)
-        return unless @streams_lock.try_acquire
+        name = Transmitting.streams_lock_name(issuer)
+        holder = SecureRandom.hex(16)
+        return unless @lock.try_acquire(name, holder, self.class.const_get(:LOCK_LEASE))
 
         begin
           current = @stream_store.find(issuer, stream_id)
@@ -144,7 +155,7 @@ module EasySsf
             reconcile(current)
           end
         ensure
-          @streams_lock.release
+          @lock.release(name, holder)
         end
       end
 
@@ -167,6 +178,7 @@ module EasySsf
         return nil unless @outbox.claim(entry, @node, now + @outbox_settings.claim_lease, now)
 
         stream = @stream_store.find(issuer, entry.stream_id)
+        @metrics.pushed(issuer, entry.receiver, PushMetricOutcome::ORPHANED, 0) if stream.nil?
         return nil unless deliverable?(entry, stream, now)
 
         delivery = stream.request.delivery
@@ -176,20 +188,70 @@ module EasySsf
           return nil
         end
         # asked again right before every push: a URL that was allowed may not be any more
-        refusal = @policy.call(delivery.endpoint_url, stream.receiver)
+        refusal = push_refusal(delivery.endpoint_url, stream.receiver)
         unless refusal.nil?
+          @metrics.pushed(issuer, stream.receiver, PushMetricOutcome::NOT_ALLOWED, 0)
           give_up(entry, DeadLetterCause::HANDLER, "the push endpoint is not allowed: #{refusal}", now)
           return nil
         end
-        record(entry, push(delivery, entry))
+        record(entry, observed_push(stream, delivery, entry))
       end
 
-      def push(delivery, entry)
-        @pusher.push(delivery.endpoint_url, delivery.authorization_header, entry.encoded_set)
+      # One push, as the tracer and the metrics see it.
+      def observed_push(stream, delivery, entry)
+        started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        observed = QueuedSet.new(issuer: issuer, receiver: stream.receiver, stream_id: entry.stream_id,
+                                 jti: entry.jti, event_type: entry.event_type)
+        result = @observations.push(observed, entry.trace || {}) do |observation|
+          pushed = push(observed, delivery, entry)
+          observation.outcome = PUSH_METRIC.fetch(pushed.outcome)
+          pushed
+        end
+        @metrics.pushed(issuer, stream.receiver, PUSH_METRIC.fetch(result.outcome),
+                        Process.clock_gettime(Process::CLOCK_MONOTONIC) - started)
+        result
+      end
+
+      # Pushes one SET, with the trace context among the headers of the request where the
+      # registration of the receiver says that its pushes carry it.
+      def push(observed, delivery, entry)
+        authorization = delivery.authorization_header
+        unless Claims.blank?(authorization)
+          # the stream has what stands for the header: the header is asked for right before the
+          # push. Where secrets are kept may be away for a moment; a SET is never pushed without
+          # the header its receiver asked for
+          authorization = resolved(observed, authorization)
+          return authorization if authorization.is_a?(PushResult)
+        end
+        if receiver_registration(observed.receiver)&.trace_propagation
+          # agreed with this receiver: its pushes carry the trace of the transmitter
+          @observations.sending(observed) do |headers|
+            traced = Internal.trace_of(headers)
+            next @pusher.push(delivery.endpoint_url, authorization, entry.encoded_set) if traced.empty?
+
+            @pusher.push(delivery.endpoint_url, authorization, entry.encoded_set, headers: traced)
+          end
+        else
+          @pusher.push(delivery.endpoint_url, authorization, entry.encoded_set)
+        end
       rescue StandardError => e
         # A pusher of the application that raises: a push that failed, named by its class in
         # the log and with the entry, as its message may name the push endpoint with its query
         PushResult.new(outcome: PushOutcome::FAILED, error: Uris.type_name(e))
+      end
+
+      # The header of the pushes of a stream for what stands for it; a PushResult if it is not
+      # to be had.
+      def resolved(observed, reference)
+        context = SecretContext.new(issuer: issuer, receiver: observed.receiver, stream_id: observed.stream_id)
+        header = @secrets.resolve(context, reference)
+        return header unless Claims.blank?(header)
+
+        PushResult.new(outcome: PushOutcome::FAILED,
+                       error: "the authorization of the push could not be had: it is gone")
+      rescue StandardError => e
+        PushResult.new(outcome: PushOutcome::FAILED,
+                       error: "the authorization of the push could not be had: #{Uris.type_name(e)}")
       end
 
       # Records what became of a push.
@@ -271,27 +333,31 @@ module EasySsf
         end
       end
 
-      # Takes the acknowledgements and the errors a poll request reports.
+      # Takes the acknowledgements and the errors a poll request reports; how many of each
+      # counted.
       def settle(stream, body, now)
         ack = body["ack"]
         errors = body["setErrs"]
         raise invalid("ack must be an array of strings") unless ack.nil? || (ack.is_a?(Array) && ack.all?(String))
         raise invalid("setErrs must be an object") unless errors.nil? || errors.is_a?(Hash)
 
-        (ack || []).each do |jti|
+        acknowledged = (ack || []).count do |jti|
           entry = @outbox.find(issuer, stream.stream_id, jti)
-          next unless !entry.nil? && entry.status.equal?(EntryStatus::PENDING)
+          next false unless !entry.nil? && entry.status.equal?(EntryStatus::PENDING)
 
           @outbox.save(entry.with(status: EntryStatus::DELIVERED, settled_at: now))
+          true
         end
-        (errors || {}).each do |jti, error|
+        rejected = (errors || {}).count do |jti, error|
           entry = @outbox.find(issuer, stream.stream_id, jti)
-          next unless !entry.nil? && entry.status.equal?(EntryStatus::PENDING)
+          next false unless !entry.nil? && entry.status.equal?(EntryStatus::PENDING)
 
           # the description is text of the receiver; the code is kept if it is known
           code = EasySsf.known_error_code(error.is_a?(Hash) ? error["err"] : nil) || ErrorCode::INVALID_REQUEST
           give_up(entry, DeadLetterCause::RECEIVER_ERROR, "the receiver reported #{code}", now)
+          true
         end
+        [acknowledged, rejected]
       end
 
       # The SETs of a stream that wait to be fetched, without those of a transaction that has

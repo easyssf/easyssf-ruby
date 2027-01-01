@@ -8,10 +8,15 @@ module EasySsf
     # +url+:: the URL as the receiver called it, with scheme, host and query.
     # +headers+:: the headers, by their names in lower case.
     # +body+:: the body, a String.
-    EndpointRequest = Data.define(:http_method, :url, :headers, :body) do
-      def initialize(http_method:, url:, headers: {}, body: "")
+    # +client_certificate+:: the certificate the receiver presented in the TLS handshake, in DER
+    #                        (a binary String); +nil+ if it presented none or whatever serves
+    #                        HTTP does not know. What an access token that is bound to a
+    #                        certificate is checked against (RFC 8705, section 3).
+    EndpointRequest = Data.define(:http_method, :url, :headers, :body, :client_certificate) do
+      def initialize(http_method:, url:, headers: {}, body: "", client_certificate: nil)
         super(http_method: http_method.to_s.upcase, url: url,
-              headers: headers.to_h { |name, value| [name.to_s.downcase, value.to_s] }.freeze, body: body.to_s)
+              headers: headers.to_h { |name, value| [name.to_s.downcase, value.to_s] }.freeze, body: body.to_s,
+              client_certificate: client_certificate)
       end
 
       # A header by its name in any case, +nil+ if absent.
@@ -24,6 +29,15 @@ module EasySsf
       def bearer_token
         scheme, _, token = header("authorization").to_s.strip.partition(" ")
         scheme.casecmp?("bearer") && !token.strip.empty? ? token.strip : nil
+      end
+
+      # The scheme, in lower case, and the token of an +Authorization+ header with the scheme
+      # +Bearer+ (RFC 6750, section 2.1) or +DPoP+ (RFC 9449, section 7.1);
+      # <tt>[nil, nil]</tt> for a request that has neither.
+      def credentials
+        scheme, _, token = header("authorization").to_s.strip.partition(" ")
+        scheme = scheme.downcase
+        %w[bearer dpop].include?(scheme) && !token.strip.empty? ? [scheme, token.strip] : [nil, nil]
       end
 
       # Without the query of the URL and the values of the headers: a receiver may have put a

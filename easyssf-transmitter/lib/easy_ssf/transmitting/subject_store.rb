@@ -63,6 +63,31 @@ module EasySsf
         end
         matching
       end
+
+      # A subject matcher: a +uri+ subject without a path stands for every +uri+ subject under
+      # it, the origin (a scheme and an authority) as the subject of a trust domain is written
+      # (<tt>wimse://trust.example.com</tt> for
+      # <tt>wimse://trust.example.com/workload/payment</tt>), with and without a slash at its
+      # end. Nothing stands for a subject of another format, a URI without an authority, or one
+      # that is an origin itself; a path prefix stands for nothing, and a +uri+ member of a
+      # complex subject is not looked at. Called with the subject, or passed on as
+      # <tt>Transmitting.method(:uri_origin_matcher)</tt>.
+      def uri_origin_matcher(subject)
+        value = subject["uri"]
+        return [] unless subject["format"] == Format::URI && value.is_a?(String)
+
+        # as written, not normalized: a receiver registered the text
+        origin, path = %r{\A([A-Za-z][A-Za-z0-9+.-]*://[^/?#]+)([^?#]*)}.match(value)&.captures
+        return [] if origin.nil? || ["", "/"].include?(path)
+
+        [Subjects.uri(origin), Subjects.uri("#{origin}/")]
+      end
+
+      # A subject matcher for which a subject stands for another if it does for one of the given
+      # ones.
+      def any_subject_matcher(*matchers)
+        ->(subject) { matchers.flatten.flat_map { |matcher| Array(matcher.call(subject)) } }
+      end
     end
   end
 

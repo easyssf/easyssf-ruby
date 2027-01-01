@@ -25,7 +25,8 @@ module EasySsf
       # The largest request body, in bytes; a larger one is answered with 413.
       MAX_REQUEST_SIZE = 256 * 1024
       WELL_KNOWN = "/.well-known/ssf-configuration"
-      private_constant :WELL_KNOWN
+      WELL_KNOWN_PATHS = [WELL_KNOWN, Settings::SSE_WELL_KNOWN_PATH].freeze
+      private_constant :WELL_KNOWN, :WELL_KNOWN_PATHS
 
       # +transmitters+ is the Transmitter to serve, or several; +authenticator+ tells which
       # receiver is calling and what it may do, a ReceiverAuthenticator.
@@ -58,7 +59,7 @@ module EasySsf
         return false unless @cors_enabled
 
         resolved = resolve(url)
-        !resolved.nil? && [WELL_KNOWN, "/jwks"].include?(resolved[1])
+        !resolved.nil? && [*WELL_KNOWN_PATHS, "/jwks"].include?(resolved[1])
       end
 
       # Answers a request.
@@ -69,6 +70,7 @@ module EasySsf
           return EndpointResponse.error(413, ErrorCode::INVALID_REQUEST, "The request is too large")
         end
         return public_document(request) { transmitter.metadata } if path == WELL_KNOWN
+        return public_document(request) { transmitter.sse_metadata } if path == Settings::SSE_WELL_KNOWN_PATH
         return public_document(request) { transmitter.jwks } if path == "/jwks"
 
         receiver = authenticated(transmitter, request)
@@ -106,6 +108,9 @@ module EasySsf
           issuer_path = path_of(transmitter.issuer)
           if path == WELL_KNOWN + issuer_path
             [transmitter, WELL_KNOWN]
+          elsif path == Settings::SSE_WELL_KNOWN_PATH + issuer_path
+            # a transmitter that does not speak the legacy profile has nothing of it
+            [transmitter, Settings::SSE_WELL_KNOWN_PATH] if transmitter.settings.speaks_legacy_profile?
           elsif !path.start_with?("/.well-known/") && (issuer_path.empty? || path == issuer_path ||
                                                       path.start_with?("#{issuer_path}/"))
             [transmitter, path.delete_prefix(issuer_path)]
@@ -115,7 +120,7 @@ module EasySsf
 
         depth = candidates.map { |transmitter, _| path_of(transmitter.issuer).length }.max
         candidates = candidates.select do |transmitter, endpoint|
-          path_of(transmitter.issuer).length == depth || endpoint == WELL_KNOWN
+          path_of(transmitter.issuer).length == depth || WELL_KNOWN_PATHS.include?(endpoint)
         end
         same_host = candidates.find { |transmitter, _| authority_of(transmitter.issuer) == authority_of(url) }
         # one transmitter behind a proxy is reached under a host of the proxy's
@@ -159,7 +164,13 @@ module EasySsf
         end
         # RFC 6750, section 3.1: a request that presented credentials is told the error code,
         # one without credentials is not
-        receiver.nil? ? unauthorized(!Claims.blank?(request.header("authorization"))) : receiver
+        return unauthorized(!Claims.blank?(request.header("authorization"))) if receiver.nil?
+
+        # the most the receiver may do, whatever its credentials allow
+        most = transmitter.receiver_registration(receiver.name)&.access
+        return receiver if most.nil? || receiver.access.nil? || most.allows?(receiver.access)
+
+        AuthenticatedReceiver.new(name: receiver.name, access: most)
       end
 
       def unauthorized(presented)

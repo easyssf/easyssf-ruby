@@ -23,9 +23,12 @@ module EasySsf
       end
 
       # Implements SetPusher.
-      def push(endpoint_url, authorization_header, encoded_set)
+      def push(endpoint_url, authorization_header, encoded_set, headers: nil)
         begin
           response = @client.post(endpoint_url) do |request|
+            # what the request is, is not for a tracer to say: its headers come first, and the
+            # Authorization header is the receiver's alone
+            (headers || {}).each { |name, value| request.headers[name] = value unless name.casecmp?("authorization") }
             request.headers["Content-Type"] = SECEVENT_MEDIA_TYPE
             request.headers["Accept"] = "application/json"
             request.headers["Authorization"] = authorization_header unless Claims.blank?(authorization_header)

@@ -24,11 +24,7 @@ module EasySsf
       # nothing (+nil+) with neither. +claims+ are the claims of the token, whose scopes are
       # +scope+ as one String (RFC 9068, section 2.2.3) or as an Array, or +scp+.
       def self.of_scopes(claims)
-        value = [claims["scope"], claims["scp"]].find { |scopes| scopes.is_a?(String) || scopes.is_a?(Array) }
-        scopes = value.is_a?(String) ? value.split : Array(value).grep(String)
-        return MANAGE if scopes.include?(SCOPE_MANAGE)
-
-        scopes.include?(SCOPE_READ) ? READ : nil
+        OAuth2.access_of(claims)
       end
     end
   end

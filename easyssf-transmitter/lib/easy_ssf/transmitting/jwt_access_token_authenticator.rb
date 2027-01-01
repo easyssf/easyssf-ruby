@@ -11,10 +11,13 @@ module EasySsf
     # +ssf.manage+ and +ssf.read+ (CAEP Interoperability Profile 1.0, section 2.7); a token with
     # neither may do nothing, which is answered with 403.
     #
-    # A token that names its holder in +cnf+ (RFC 8705, RFC 9449) is a token for that holder
-    # only. This proof of concept checks neither a client certificate nor a DPoP proof, so such
-    # a token is refused: it is never taken for a bearer token. A JWT is verified without asking
-    # its issuer: a token that was revoked is accepted until it expires.
+    # A token that names its holder in +cnf+ is a token for that holder only: one that is bound
+    # to a certificate (RFC 8705, section 3) is accepted from the caller that presented that
+    # certificate in the TLS handshake (<tt>EndpointRequest#client_certificate</tt>), one that
+    # is bound to a key (RFC 9449) with the +DPoP+ scheme and a proof the +dpop_proof_verifier+
+    # accepts, and one that is bound in a way that cannot be checked here not at all. A JWT is
+    # verified without asking its issuer: a token that was revoked is accepted until it expires;
+    # IntrospectionAuthenticator asks.
     class JwtAccessTokenAuthenticator
       include ReceiverAuthenticator
 
@@ -30,11 +33,18 @@ module EasySsf
       # +receivers+ gives the name of the receiver of each client id; the client id is the name
       # of a client if +nil+, and a client that is not listed is unknown if a Hash is given.
       # +clock_skew+ is how far the clocks may differ, in seconds; +client_id_claims+ the claims
-      # the client is read from; +client_credentials_only+ whether only a token of the client
-      # itself is accepted (client credentials grant), whose +sub+ is the client (RFC 9068,
-      # section 2.2); +clock+ tells the time.
+      # the client is read from, +client_id+ (RFC 9068, section 2.2) and +azp+ by default;
+      # +client_credentials_only+ whether only a token of the client itself is accepted (client
+      # credentials grant): with +false+ a token a user got for the client, with the
+      # authorization code grant for example, makes that client the receiver as well.
+      # +client_token_claims+ is how a token shows that the client got it for itself: its +sub+
+      # is the client by default (RFC 9068, section 2.2), see OAuth2.of_the_client?.
+      # +dpop_proof_verifier+ verifies the DPoP proof of a request (a DpopProofVerifier);
+      # without one, which is the default, a token that is bound to a key is refused. +clock+
+      # tells the time.
       def initialize(issuer, keys, audience: nil, receivers: nil, clock_skew: 60,
-                     client_id_claims: %w[client_id azp], client_credentials_only: true, clock: nil)
+                     client_id_claims: OAuth2::DEFAULT_CLIENT_ID_CLAIMS, client_credentials_only: true,
+                     client_token_claims: nil, dpop_proof_verifier: nil, clock: nil)
         @issuer = issuer
         @static = keys.is_a?(Hash) ? Array(keys["keys"] || keys[:keys]).grep(Hash).freeze : nil
         @provider = keys.is_a?(Hash) ? nil : keys
@@ -43,16 +53,18 @@ module EasySsf
         @clock_skew = clock_skew
         @client_id_claims = client_id_claims.to_a.dup.freeze
         @client_credentials_only = client_credentials_only
+        @client_token_claims = (client_token_claims || OAuth2::DEFAULT_CLIENT_TOKEN_CLAIMS).to_h.dup.freeze
+        @dpop_proof_verifier = dpop_proof_verifier
         @clock = clock || -> { Time.now.utc }
         freeze
       end
 
       # Implements ReceiverAuthenticator.
       def authenticate(issuer, request)
-        token = request.bearer_token
+        scheme, token = request.credentials
         return nil if token.nil? || token.count(".") != 2 || token.bytesize > MAX_TOKEN_SIZE
 
-        header = segment(token, 0)
+        header = Internal.jwt_segment(token, 0)
         return nil if header.nil?
 
         # RFC 9068, section 2.1: the type tells an access token from an ID token or a SET
@@ -65,7 +77,17 @@ module EasySsf
           raise InvalidTokenError, "the token is signed with an algorithm that is not accepted"
         end
 
-        receiver_of(verified(token, algorithm, header["kid"]), issuer)
+        receiver = receiver_of(verified(token, algorithm, header["kid"]), issuer)
+        return nil if receiver.nil?
+
+        # RFC 8705, section 3 and RFC 9449, section 7.1: a token that names its holder is a
+        # token for that holder only
+        confirmation = Internal.jwt_segment(token, 1)["cnf"]
+        unless OAuth2.presented_by_its_holder?(token, confirmation, scheme == "dpop", request, @dpop_proof_verifier)
+          raise InvalidTokenError, "the token is not presented by its holder"
+        end
+
+        receiver
       end
 
       # :nodoc:
@@ -82,19 +104,16 @@ module EasySsf
         end
 
         check_times(claims)
-        client_id = @client_id_claims.filter_map { |name| Claims.string_member(claims, name) }.first
+        client_id = OAuth2.client_id_of(claims, @client_id_claims)
         raise InvalidTokenError, "the token names no client" if client_id.nil?
 
         name = @receivers.nil? ? client_id : @receivers[client_id]
         return nil if name.nil?
-        if @client_credentials_only && claims["sub"] != client_id
+        if @client_credentials_only && !OAuth2.of_the_client?(claims, client_id, @client_token_claims)
           raise InvalidTokenError, "the token was not issued to the client itself"
         end
-        # RFC 8705, section 3 and RFC 9449, section 7.1: a token that names its holder is a
-        # token for that holder only, and who holds it cannot be checked here
-        raise InvalidTokenError, "the token is bound to its holder, which is not checked here" if claims.key?("cnf")
 
-        AuthenticatedReceiver.new(name: name, access: ReceiverAccess.of_scopes(claims))
+        AuthenticatedReceiver.new(name: name, access: OAuth2.access_of(claims))
       end
 
       def check_times(claims)
@@ -119,7 +138,7 @@ module EasySsf
           candidates = keys(refresh).select { |jwk| Claims.blank?(kid) || jwk["kid"] == kid }
           candidates.each do |jwk|
             JWT::EncodedToken.new(token).verify_signature!(algorithm: algorithm, key: JWT::JWK.new(jwk).verify_key)
-            claims = segment(token, 1)
+            claims = Internal.jwt_segment(token, 1)
             return claims unless claims.nil?
           rescue JWT::DecodeError, JWT::JWKError, OpenSSL::OpenSSLError, ArgumentError
             next # a key of another type than the algorithm, or not this key
@@ -127,16 +146,6 @@ module EasySsf
           break if !candidates.empty? || !@static.nil?
         end
         raise InvalidTokenError, "the token is not signed with a key of the authorization server"
-      end
-
-      # A segment of the token as a JSON object, +nil+ if it is none.
-      def segment(token, index)
-        part = token.split(".", -1)[index].to_s
-        return nil unless part.match?(/\A[A-Za-z0-9_-]+\z/)
-
-        Claims.parse(part.tr("-_", "+/").unpack1("m").force_encoding(Encoding::UTF_8))
-      rescue ArgumentError
-        nil
       end
     end
   end

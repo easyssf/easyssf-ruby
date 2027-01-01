@@ -24,10 +24,11 @@ module TransmitterSupport
   class ScriptedPusher
     include EasySsf::Transmitting::SetPusher
 
-    attr_reader :pushed, :answers
+    attr_reader :pushed, :answers, :headers
 
     def initialize
       @pushed = []
+      @headers = []
       @answers = []
     end
 
@@ -36,8 +37,9 @@ module TransmitterSupport
                                                         retry_after: retry_after)
     end
 
-    def push(endpoint_url, authorization_header, encoded_set)
+    def push(endpoint_url, authorization_header, encoded_set, headers: nil)
       @pushed << [endpoint_url, authorization_header, encoded_set]
+      @headers << (headers || {}).to_h
       @answers.shift || EasySsf::Transmitting::PushResult.new(outcome: EasySsf::Transmitting::PushOutcome::DELIVERED)
     end
   end
@@ -112,13 +114,16 @@ module TransmitterSupport
   end
 
   # A fixture; +settings+ are keywords of Settings, and +issuer+ the issuer, +transmitter+
-  # keywords of the Transmitter, +cors_enabled+ the one of the Endpoints.
-  def new_fixture(issuer: ISSUER, transmitter: {}, cors_enabled: true, **settings)
+  # keywords of the Transmitter (mappers, a filter, metrics, a signer), +registrations+ the
+  # registrations of its receivers, +cors_enabled+ the one of the Endpoints.
+  def new_fixture(issuer: ISSUER, transmitter: {}, registrations: [], cors_enabled: true, **settings)
     clock = EasySsf::Testing::ManualClock.new
     pusher = ScriptedPusher.new
+    parts = { registrations: InMemoryReceiverRegistrationStore.new }.merge(transmitter)
+    registrations.each { |registration| parts[:registrations].save(issuer, registration) }
     built = Transmitter.new(
-      Settings.new(issuer, events_supported: EVENTS, **settings), signer,
-      pusher: pusher, outbox_settings: OutboxSettings.new(interval: 3600), clock: clock, logger: quiet, **transmitter
+      Settings.new(issuer, events_supported: EVENTS, **settings), parts.delete(:signer) || signer,
+      pusher: pusher, outbox_settings: OutboxSettings.new(interval: 3600), clock: clock, logger: quiet, **parts
     )
     Fixture.new(built, Endpoints.new(built, authenticator, cors_enabled: cors_enabled, logger: quiet), pusher, clock)
   end

@@ -21,15 +21,23 @@ module EasySsf
     # +cause+:: why it was given up, a DeadLetterCause.
     # +receiver+:: the name of the receiver its stream belonged to when it was queued.
     # +event_type+:: the event type of the SET, as URI.
+    # +trace+:: what a tracer wanted kept with the SET when it was queued, to link its push to
+    #           its publication (TransmitterObservations#queued); the transmitter does not look
+    #           into it.
     # +sequence+:: the order it was queued in.
     OutboxEntry = Data.define(
       :issuer, :stream_id, :jti, :encoded_set, :push, :queued_at, :generation, :about_stream, :status, :attempts,
-      :next_attempt_at, :last_error, :settled_at, :cause, :receiver, :event_type, :sequence
+      :next_attempt_at, :last_error, :settled_at, :cause, :receiver, :event_type, :trace, :sequence
     ) do
       def initialize(issuer:, stream_id:, jti:, encoded_set:, push:, queued_at:, generation: 0, about_stream: false,
                      status: EntryStatus::PENDING, attempts: 0, next_attempt_at: nil, last_error: nil,
-                     settled_at: nil, cause: nil, receiver: nil, event_type: nil, sequence: 0)
-        super
+                     settled_at: nil, cause: nil, receiver: nil, event_type: nil, trace: {}, sequence: 0)
+        super(
+          issuer: issuer, stream_id: stream_id, jti: jti, encoded_set: encoded_set, push: push, queued_at: queued_at,
+          generation: generation, about_stream: about_stream, status: status, attempts: attempts,
+          next_attempt_at: next_attempt_at, last_error: last_error, settled_at: settled_at, cause: cause,
+          receiver: receiver, event_type: event_type, trace: trace.to_h.dup.freeze, sequence: sequence
+        )
       end
 
       # The SET is not for a log.
