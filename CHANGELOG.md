@@ -243,6 +243,13 @@ as an argument.**
   `example-wise-transmitter`, a trust domain authority that publishes the events of the OpenID
   WISE profile (draft). Both use the unpublished `easyssf-transmitter` and are not published
   either.
+- `StreamConfiguration#satisfies?` compares the `authorization_header` of a push delivery in
+  constant time, as the push endpoint does with the header of a request: the receiver asks it
+  whether the stream a transmitter returned is the one it wants, with the header it expects.
+  And what `MaxAgePolicy` takes for the start of the URIs of event types has to begin with the
+  scheme of a URI: `foo/` is refused by `MaxAgePolicy.new(by_namespace:)`, by `of_names` and in
+  `set-validation.event-max-age`, as it is the start of no event type and would be a limit for
+  nothing. Both as in easyssf for Java.
 - **Policies on top of verification.** `SetPolicy` is what a receiver demands of a SET beyond
   what makes it a valid SET of its transmitter: `JwtVerifier#add_policy`, `#policies` and
   `#remove_policy`, `VerifierOptions#policies`, `EasySsf.with_policies` (a `PolicyVerifier`)

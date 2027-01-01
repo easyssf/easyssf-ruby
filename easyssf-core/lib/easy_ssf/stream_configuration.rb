@@ -1,5 +1,7 @@
 # frozen_string_literal: true
 
+require "openssl"
+
 module EasySsf
   # The configuration of an event stream (SSF 1.0, section 8.1.1), as a transmitter returns it:
   # what the receiver asked for, completed by what the transmitter supplies. What a receiver
@@ -192,9 +194,16 @@ module EasySsf
       return false if delivery.nil? || !requested.same_target_as?(delivery)
 
       header = requested.authorization_header
-      return false unless header.nil? || header == delivery.authorization_header
+      return false unless header.nil? || same_secret?(header, delivery.authorization_header)
 
       Internal.holds?(Claims.object_member(@claims, "delivery") || {}, requested.additional_properties)
+    end
+
+    # A secret: compared without saying how much of it is the same by the time it takes, and on
+    # digests, as the lengths may differ.
+    def same_secret?(expected, actual)
+      actual.is_a?(String) &&
+        OpenSSL.secure_compare(OpenSSL::Digest::SHA256.digest(expected), OpenSSL::Digest::SHA256.digest(actual))
     end
   end
 end

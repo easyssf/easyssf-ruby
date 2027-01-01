@@ -797,6 +797,14 @@ class VerifierTest < Minitest::Test
     no_alias = assert_raises(ArgumentError) { MaxAgePolicy.new(by_event_type: { "NoSuchAlias" => 5 * MINUTE }) }
 
     assert_includes no_alias.message, "NoSuchAlias"
+    # nor is what ends like a namespace and is the start of no URI
+    ["foo/", "/", ":", "caep events:", "1abc:"].each do |no_namespace|
+      refused = assert_raises(ArgumentError) { MaxAgePolicy.of_names(nil, { no_namespace => 5 * MINUTE }) }
+
+      assert_includes refused.message, no_namespace
+      assert_raises(ArgumentError) { MaxAgePolicy.new(by_namespace: { no_namespace => 5 * MINUTE }) }
+    end
+    assert_raises(ArgumentError) { MaxAgePolicy.new(by_namespace: { "schemas.openid.net/secevent/" => 5 * MINUTE }) }
     assert_predicate MaxAgePolicy.new, :empty?
     assert_includes assert_raises(ArgumentError) { MaxAgePolicy.new(0) }.message, "positive"
   end

@@ -26,8 +26,10 @@ module EasySsf
     # with an event whose type URI starts with the text: the event types of a profile the library
     # has no family for, or of an application. +clock+ tells the time, for a test that lets it pass.
     #
-    # Raises ArgumentError if an age is not positive, a namespace is empty, or an event type is
-    # neither an absolute URI nor a known alias, which would be a limit for nothing.
+    # Raises ArgumentError if an age is not positive, a namespace is empty or does not start with
+    # the scheme of a URI (<tt>foo/</tt> for instance, which is the start of no event type), or
+    # an event type is neither an absolute URI nor a known alias: each would be a limit for
+    # nothing.
     def initialize(max_age = nil, by_family: nil, by_event_type: nil, by_namespace: nil, clock: nil)
       @max_age = max_age.nil? ? nil : positive(max_age)
       @by_family = (by_family || {}).to_h { |family, age| [family, positive(age)] }.freeze
@@ -40,8 +42,14 @@ module EasySsf
 
         [resolved, positive(age)]
       end.freeze
-      raise ArgumentError, "a namespace must not be empty" if (by_namespace || {}).each_key.any? do |n|
-        Claims.blank?(n)
+      (by_namespace || {}).each_key do |namespace|
+        raise ArgumentError, "a namespace must not be empty" if Claims.blank?(namespace)
+        next if Internal.starts_a_uri?(namespace)
+
+        # an event type is an absolute URI (RFC 8417, section 2.2), which starts with a scheme
+        # (RFC 3986, section 3.1): what starts otherwise is the start of no event type
+        raise ArgumentError,
+              "a namespace must be what absolute URIs start with, a scheme at least: #{namespace.to_s.inspect}"
       end
 
       # the longest first
@@ -53,7 +61,8 @@ module EasySsf
 
     # A policy from the names a configuration has: the name of a family (+caep+, +risc+, +scim+,
     # +ssf+ or a registered one, in any case), what the URIs of some event types start with if it
-    # ends with <tt>/</tt> or <tt>:</tt>, and an event type otherwise, by URI or by alias. A
+    # ends with <tt>/</tt> or <tt>:</tt>, which begins with the scheme of a URI, and an event
+    # type otherwise, by URI or by alias. A
     # configuration does not always keep the case of a name, an environment variable for
     # instance: an alias is found whatever its case is, if only one alias is written that way.
     #
@@ -156,6 +165,15 @@ module EasySsf
 
     def text(age)
       age == age.to_i ? "#{age.to_i}s" : "#{age}s"
+    end
+  end
+
+  # Private helpers of the receiver, not API.
+  module Internal
+    # Whether a text is what absolute URIs start with: it begins with the scheme of a URI (RFC
+    # 3986, section 3.1).
+    def self.starts_a_uri?(text)
+      text.to_s.match?(/\A[A-Za-z][A-Za-z0-9+.-]*:/)
     end
   end
 end

@@ -236,6 +236,21 @@ class StreamRequestTest < Minitest::Test
       StreamRequest.push(PUSH_ENDPOINT, authorization_header: "Bearer secret", events_requested: revoked)
     )
     refute StreamConfiguration.new({}).satisfies?(StreamRequest.poll)
+    # or sends another one than the receiver asks for, of the same length or not
+    authorized = StreamConfiguration.new(
+      { "delivery" => PUSH.merge("authorization_header" => "Bearer secret"),
+        "events_requested" => [EventTypes::CAEP_SESSION_REVOKED] }
+    )
+
+    ["Bearer secreT", "Bearer secret2", "Bearer", "Bearer s\u00e9cret"].each do |other|
+      refute authorized.satisfies?(
+        StreamRequest.push(PUSH_ENDPOINT, authorization_header: other, events_requested: revoked)
+      ), other
+    end
+
+    assert authorized.satisfies?(
+      StreamRequest.push(PUSH_ENDPOINT, authorization_header: "Bearer secret", events_requested: revoked)
+    )
   end
 
   def test_stream_does_not_satisfy_a_request_with_other_additional_properties

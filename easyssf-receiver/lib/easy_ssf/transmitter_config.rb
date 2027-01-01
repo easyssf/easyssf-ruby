@@ -137,7 +137,7 @@ module EasySsf
 
         # a limit for nothing, without anybody noticing
         failures << "#{key}is no event type: not the URI of one, no alias, no family (caep, risc, scim, ssf or a " \
-                    "registered one) and not what URIs start with, which ends in / or :"
+                    "registered one) and not what URIs start with, which begins with a scheme and ends in / or :"
       end
       stream.events_requested.each do |requested|
         if !Internal.names_events_requested?(requested, event_aliases, event_families)
@@ -303,7 +303,11 @@ module EasySsf
     # Whether a key of +event-max-age+ names something: a family, what URIs start with, or an
     # event type by URI or by alias in any case, an alias of the configuration included.
     def self.names_events?(name, event_aliases, event_families)
-      names_family?(name, event_families) || name.to_s.end_with?("/", ":") || names_event_type?(name, event_aliases)
+      return true if names_family?(name, event_families)
+      # what URIs start with begins with a scheme: foo/ is the start of no event type
+      return starts_a_uri?(name) if name.to_s.end_with?("/", ":")
+
+      names_event_type?(name, event_aliases)
     end
 
     # Whether what +events-requested+ names is something to ask for: anything but a family
