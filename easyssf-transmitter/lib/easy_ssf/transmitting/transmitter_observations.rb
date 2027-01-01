@@ -6,8 +6,8 @@ module EasySsf
     # it, over the SET that is queued for each stream, to the push that delivers that SET, which
     # may happen later. The port of +SsfTransmitterObservations+ of the Java proof of concept,
     # with blocks where Java wraps an action and Python has context managers: every method runs
-    # the block it is given, once, and returns what the block returns. What the work raises
-    # passes through.
+    # the block it is given, once; what it returns is not looked at. What the work raises passes
+    # through.
     #
     # It knows no tracing library: an integration that traces with OpenTelemetry implements
     # #publish, #queued and #push with spans of kind internal, producer and consumer. What links

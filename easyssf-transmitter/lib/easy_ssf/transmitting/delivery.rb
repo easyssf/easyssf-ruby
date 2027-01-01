@@ -202,10 +202,10 @@ module EasySsf
         started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
         observed = QueuedSet.new(issuer: issuer, receiver: stream.receiver, stream_id: entry.stream_id,
                                  jti: entry.jti, event_type: entry.event_type)
-        result = @observations.push(observed, entry.trace || {}) do |observation|
-          pushed = push(observed, delivery, entry)
-          observation.outcome = PUSH_METRIC.fetch(pushed.outcome)
-          pushed
+        result = nil
+        @observations.push(observed, entry.trace || {}) do |observation|
+          result = push(observed, delivery, entry)
+          observation.outcome = PUSH_METRIC.fetch(result.outcome)
         end
         @metrics.pushed(issuer, stream.receiver, PUSH_METRIC.fetch(result.outcome),
                         Process.clock_gettime(Process::CLOCK_MONOTONIC) - started)
@@ -225,12 +225,16 @@ module EasySsf
         end
         if receiver_registration(observed.receiver)&.trace_propagation
           # agreed with this receiver: its pushes carry the trace of the transmitter
+          result = nil
           @observations.sending(observed) do |headers|
             traced = Internal.trace_of(headers)
-            next @pusher.push(delivery.endpoint_url, authorization, entry.encoded_set) if traced.empty?
-
-            @pusher.push(delivery.endpoint_url, authorization, entry.encoded_set, headers: traced)
+            result = if traced.empty?
+                       @pusher.push(delivery.endpoint_url, authorization, entry.encoded_set)
+                     else
+                       @pusher.push(delivery.endpoint_url, authorization, entry.encoded_set, headers: traced)
+                     end
           end
+          result
         else
           @pusher.push(delivery.endpoint_url, authorization, entry.encoded_set)
         end

@@ -449,6 +449,7 @@ module EasySsf
           raise ArgumentError, "the subject of an event must be a subject identifier"
         end
 
+        publication = nil
         @observations.publish(issuer, event.event_type) do
           txn = EasySsf.new_jti if Claims.blank?(txn)
           queued = []
@@ -467,8 +468,9 @@ module EasySsf
               wake_drainer
             end)
           end
-          Publication.new(txn: txn, queued: queued, duplicates: duplicates)
+          publication = Publication.new(txn: txn, queued: queued, duplicates: duplicates)
         end
+        publication
       end
 
       # :nodoc:
@@ -967,8 +969,9 @@ module EasySsf
         observed = QueuedSet.new(issuer: issuer, receiver: stream.receiver, stream_id: stream.stream_id,
                                  jti: claims["jti"], event_type: event.event_type)
         # a tracer hands over what it wants kept with the SET, to link its push to this moment
-        taken = @observations.queued(observed) do |carried|
-          @outbox.add(
+        taken = false
+        @observations.queued(observed) do |carried|
+          taken = @outbox.add(
             OutboxEntry.new(
               issuer: issuer, stream_id: stream.stream_id, jti: claims["jti"], encoded_set: encoded_set,
               push: stream.push?, queued_at: now, generation: stream.generation, about_stream: about_stream,
