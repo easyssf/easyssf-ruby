@@ -235,6 +235,14 @@ as an argument.**
   only. It exists to use the types of `easyssf-core` from the producing side before 1.0 and to
   test the receiver against something real. It is built and tested with the project and not
   pushed to rubygems.org; nothing published changes.
+- **Transmitter examples, and `examples` is `examples-receiver` now.** The three receiver
+  examples moved from `examples/` to [`examples-receiver/`](examples-receiver), as in the Python
+  repository; nothing about them changed but the paths in their READMEs.
+  [`examples-transmitter/`](examples-transmitter) is new: `example-transmitter`, an application
+  on Sinatra that publishes a CAEP session revoked event when a session ends, and
+  `example-wise-transmitter`, a trust domain authority that publishes the events of the OpenID
+  WISE profile (draft). Both use the unpublished `easyssf-transmitter` and are not published
+  either.
 - **Policies on top of verification.** `SetPolicy` is what a receiver demands of a SET beyond
   what makes it a valid SET of its transmitter: `JwtVerifier#add_policy`, `#policies` and
   `#remove_policy`, `VerifierOptions#policies`, `EasySsf.with_policies` (a `PolicyVerifier`)

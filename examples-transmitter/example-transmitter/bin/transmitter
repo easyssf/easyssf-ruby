@@ -1,0 +1,58 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+# Runs the example transmitter on Puma.
+#
+#   bundle exec bin/transmitter                      # http://localhost:9000
+#   SSF_INSECURE_PUSH_URLS='http://localhost:8081/*' bundle exec bin/transmitter
+#
+# SSF_ISSUER, SSF_RECEIVER_TOKEN and SSF_INSECURE_PUSH_URLS override the defaults.
+
+ENV["BUNDLE_GEMFILE"] ||= File.expand_path("../Gemfile", __dir__)
+require "bundler/setup"
+$LOAD_PATH.unshift(File.expand_path("../lib", __dir__))
+
+require "logger"
+require "optparse"
+require "puma"
+require "puma/configuration"
+require "puma/launcher"
+require "example_transmitter"
+
+listen = ExampleTransmitter::DEFAULT_LISTEN
+OptionParser.new do |options|
+  options.banner = "Usage: transmitter [options]"
+  options.on("--listen ADDRESS", "address to listen on, host:port or :port (default #{listen})") { |v| listen = v }
+end.parse!
+host, _, port = listen.rpartition(":")
+host = "0.0.0.0" if host.empty?
+
+logger = Logger.new($stderr, level: ENV.fetch("LOG_LEVEL", "info"))
+logger.formatter = lambda do |severity, time, _program, message|
+  "#{time.strftime("%H:%M:%S.%L")} #{severity.ljust(5)} #{message}\n"
+end
+
+application = ExampleTransmitter.build(
+  issuer: ENV.fetch("SSF_ISSUER", "http://localhost:#{port}"),
+  receiver_token: ENV.fetch("SSF_RECEIVER_TOKEN", ExampleTransmitter::DEFAULT_RECEIVER_TOKEN),
+  insecure_push_urls: ExampleTransmitter.insecure_push_urls(ENV.fetch("SSF_INSECURE_PUSH_URLS", nil)),
+  logger: logger
+)
+
+puma = Puma::Configuration.new do |server|
+  server.app application.rack
+  server.bind "tcp://#{host}:#{port}"
+  # Single mode, no workers: the streams and the outbox live in the memory of this one process.
+  # With workers each would have streams of its own.
+  server.workers 0
+  server.raise_exception_on_sigterm false
+end
+
+# the drainer of the outbox pushes what is published, on a thread of its own
+application.transmitter.start
+begin
+  logger.info("The transmitter #{application.transmitter.issuer} listens on #{host}:#{port}")
+  Puma::Launcher.new(puma).run
+ensure
+  application.transmitter.stop
+end

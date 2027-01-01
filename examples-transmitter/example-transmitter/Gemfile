@@ -1,0 +1,20 @@
+# frozen_string_literal: true
+
+source "https://rubygems.org"
+
+# The gems of this repository, from their directories. easyssf-transmitter is not published: an
+# application outside this repository cannot name a version of it.
+gem "easyssf-core", path: "../../easyssf-core"
+gem "easyssf-transmitter", path: "../../easyssf-transmitter"
+
+gem "puma", "~> 8.2"
+gem "sinatra", "~> 4.1"
+
+group :development, :test do
+  # the receiver of easyssf is the receiver of the tests
+  gem "easyssf-receiver", path: "../../easyssf-receiver"
+  gem "easyssf-test", path: "../../easyssf-test"
+  gem "minitest", ">= 5.25"
+  gem "rack-test", "~> 2.2"
+  gem "rake", "~> 13.2"
+end
