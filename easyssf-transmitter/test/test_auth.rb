@@ -4,8 +4,8 @@ require "test_helper"
 require "transmitter_support"
 
 # Who is calling the transmitter, and what it may do there: a fixed bearer token and a JWT
-# access token (RFC 9068). +tests/test_auth.py+ of the Python port, without the tokens that are
-# bound to a certificate or a key, which this proof of concept refuses.
+# access token (RFC 9068). +tests/test_auth.py+ of the Python port; the tokens that are bound to
+# a certificate or a key are in +test_oauth2.rb+.
 class TransmitterAuthTest < Minitest::Test
   include TransmitterSupport
 

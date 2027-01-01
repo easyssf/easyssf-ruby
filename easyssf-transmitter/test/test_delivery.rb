@@ -5,8 +5,8 @@ require "transmitter_support"
 
 # Publishing and delivery through the outbox: push (RFC 8935), poll (RFC 8936), the status of a
 # stream (SSF 1.0, section 8.1.2) and what is hard to get right about them.
-# +tests/test_delivery.py+ of the Python port, without what this proof of concept does not have:
-# several nodes on one outbox, receiver registrations, metrics and tracing.
+# +tests/test_delivery.py+ of the Python port; registrations, metrics and tracing have test files
+# of their own.
 class TransmitterDeliveryTest < Minitest::Test
   include TransmitterSupport
   include EasySsf::Testing::Waiting
@@ -628,5 +628,201 @@ class TransmitterDeliveryTest < Minitest::Test
     assert_equal 0, outbox.change_delivery(ISSUER, stream_id, true, now)
     assert_equal 1, outbox.change_delivery(ISSUER, stream_id, true, now, held: true)
     assert outbox.claim(outbox.find(ISSUER, stream_id, jti), "another drainer", now + 300, now), "nobody's afterwards"
+  end
+
+  def test_entry_a_node_holds_is_handed_over_and_is_not_that_nodes_any_more
+    outbox = transmitter.outbox
+    now = fixture.clock.call
+    lease = now + 300
+    held = entry("s1", "a1", push: true)
+    outbox.add(held)
+
+    assert outbox.claim(held, "node-1", lease, now)
+    assert_equal 1, outbox.change_delivery(ISSUER, "s1", false, now, held: true)
+    moved = outbox.find(ISSUER, "s1", "a1")
+
+    refute moved.push
+    assert_same EntryStatus::PENDING, moved.status
+    assert_empty outbox.due(ISSUER, lease)
+    assert_equal 0, outbox.change_delivery(ISSUER, "s1", false, now, held: true)
+    # no node's: had it stayed pushed, another node could have it at once
+    assert_equal 1, outbox.change_delivery(ISSUER, "s1", true, now)
+    assert outbox.claim(held, "node-2", lease, now)
+  end
+
+  def test_entry_a_node_holds_keeps_its_way_of_delivery_when_its_stream_changes_until_the_claim_has_run_out
+    outbox = transmitter.outbox
+    now = fixture.clock.call
+    lease = now + 300
+    [entry("s1", "a1", push: true), entry("s1", "a2", push: true), entry("s1", "other", push: false),
+     entry("s2", "of-another-stream", push: true)].each { |queued| outbox.add(queued) }
+
+    assert outbox.claim(entry("s1", "a1", push: true), "node-1", lease, now)
+    # a push may be under way for what a node holds: it stays as it is, and that node's
+    assert_equal 1, outbox.change_delivery(ISSUER, "s1", false, now)
+    assert_equal({ "a1" => true, "a2" => false, "other" => false },
+                 outbox.of_stream(ISSUER, "s1").to_h { |found| [found.jti, found.push] })
+    refute outbox.claim(entry("s1", "a1", push: true), "node-2", lease, now)
+    assert_equal 0, outbox.change_delivery(ISSUER, "s1", false, now)
+    # the node is gone, its claim run out: the entry goes with the others
+    assert_equal 1, outbox.change_delivery(ISSUER, "s1", false, lease)
+    assert_equal [false, false, false], outbox.of_stream(ISSUER, "s1").map(&:push)
+    # and the other way round, which makes them due
+    assert_equal 3, outbox.change_delivery(ISSUER, "s1", true, lease)
+    assert_equal %w[a1 a2 other of-another-stream], outbox.due(ISSUER, lease).map(&:jti)
+    # what is settled stays what it was
+    outbox.save(outbox.find(ISSUER, "s1", "a2").with(status: EntryStatus::DELIVERED, settled_at: now))
+
+    assert_equal 2, outbox.change_delivery(ISSUER, "s1", false, lease)
+    assert outbox.find(ISSUER, "s1", "a2").push
+  end
+
+  def test_failed_push_of_a_stream_that_cannot_be_read_afterwards_costs_no_attempt
+    # After a push that failed the drainer looks at the stream once more, as it may be polled
+    # by now. If the stream cannot be read, the attempt is not counted: it might be the last one
+    # of a SET that is to be fetched.
+    stream_id = fixture.push_stream
+    streams = transmitter.stream_store
+    away = []
+    streams.define_singleton_method(:find) do |issuer, id|
+      raise "postgresql://db.internal/streams is away" unless away.empty?
+
+      super(issuer, id)
+    end
+    fixture.pusher.define_singleton_method(:push) do |*arguments|
+      away << true
+      super(*arguments)
+    end
+    fixture.pusher.answer(PushOutcome::FAILED)
+    jti = published
+    transmitter.drain
+    away.clear
+    fixture.pusher.singleton_class.send(:remove_method, :push)
+    found = transmitter.outbox.find(ISSUER, stream_id, jti)
+
+    assert found.push
+    assert_same EntryStatus::PENDING, found.status
+    assert_equal [0, fixture.clock.call + 5], [found.attempts, found.next_attempt_at]
+    assert_equal "the push failed and the stream could not be read: RuntimeError", found.last_error
+    # the store is back: pushed again
+    fixture.clock.advance(5)
+    transmitter.drain
+
+    assert_same EntryStatus::DELIVERED, transmitter.outbox.find(ISSUER, stream_id, jti).status
+  end
+
+  def test_hand_over_that_fails_costs_no_attempt
+    # The hand-over may fail, a store that is away for a moment. That is no attempt to push: the
+    # SET would be given up without ever having been pushed to where its stream is now, and the
+    # SETs of the other streams would wait for the next tick.
+    stream_id = fixture.push_stream
+    fixture.pusher.answer(PushOutcome::FAILED)
+    jti = published
+    transmitter.drain
+    outbox = transmitter.outbox
+    make_polled(stream_id)
+    failing = [true]
+    outbox.define_singleton_method(:change_delivery) do |*arguments, held: false|
+      raise "postgresql://db.internal/outbox is away" if held && !failing.empty? && failing.clear
+
+      super(*arguments, held: held)
+    end
+    fixture.clock.advance(60)
+    delivery = { "method" => DeliveryMethod::PUSH.uri, "endpoint_url" => PUSH_URL }
+    other_id = fixture.create({ "delivery" => delivery, "events_requested" => EVENTS }, token: OTHER_TOKEN)["stream_id"]
+    later = publish.queued.to_h
+    pushed = fixture.pusher.pushed.length
+    transmitter.drain
+
+    assert_empty failing
+    found = outbox.find(ISSUER, stream_id, jti)
+
+    assert found.push
+    assert_same EntryStatus::PENDING, found.status
+    assert_equal [1, fixture.clock.call + 5], [found.attempts, found.next_attempt_at]
+    assert_includes found.last_error, "RuntimeError"
+    refute_includes found.last_error, "db.internal"
+    # the SET of the other stream went out with the same look
+    assert_equal pushed + 1, fixture.pusher.pushed.length
+    assert_same EntryStatus::DELIVERED, outbox.find(ISSUER, other_id, later[other_id]).status
+    # and the lock of the streams is given back: the store is back, the SET goes to the poll
+    fixture.clock.advance(5)
+    transmitter.drain
+
+    assert_empty outbox.all(ISSUER, EntryStatus::DEAD_LETTER)
+    assert_equal [jti, later[stream_id]], fixture.poll(stream_id)["sets"].keys
+  end
+
+  # a stream that becomes a polled one while a SET for it is being pushed
+
+  # One publishes for a pushed stream, and pushes at once, while the receiver has the stream
+  # polled, again and again. Whichever is first: the SET is pushed, or it is there to be fetched,
+  # and it is never given up or left where nobody delivers it. Not both. Python interleaves two
+  # tasks at chosen moments; here two threads race in every third turn, and the other turns
+  # have one of them go first, so that both orders are tried for certain.
+  def test_set_published_while_its_stream_becomes_polled_is_pushed_or_fetched_and_not_both
+    stream_id = fixture.push_stream
+    fixture.pusher.define_singleton_method(:push) do |*arguments|
+      sleep(0.001)
+      super(*arguments)
+    end
+    publishing = lambda do
+      published.tap { transmitter.drain }
+    end
+    polled_from_now_on = lambda do
+      fixture.json("PATCH", "/streams",
+                   { "stream_id" => stream_id, "delivery" => { "method" => DeliveryMethod::POLL.uri } })
+    end
+    outcomes = []
+    24.times do |turn|
+      before = fixture.pusher.pushed.length
+      jti = case turn % 3
+            when 0 then publishing.call.tap { polled_from_now_on.call }
+            when 1 then polled_from_now_on.call.then { publishing.call }
+            else
+              change = Thread.new { polled_from_now_on.call }
+              Thread.new { publishing.call }.value.tap { change.join }
+            end
+      # the next look of the drainer hands over what is left; a moment later, where the streams
+      # were being changed when it looked first
+      fixture.clock.advance(5)
+      transmitter.drain
+      fetched = fixture.poll(stream_id)["sets"].keys
+      pushes = fixture.pusher.pushed.length - before
+
+      assert_includes [[1, []], [0, [jti]]], [pushes, fetched], "turn #{turn}"
+      outcomes << (pushes.zero? ? "fetched" : "pushed")
+
+      assert_empty transmitter.outbox.all(ISSUER, EntryStatus::DEAD_LETTER)
+      fixture.poll(stream_id, { "maxEvents" => 0, "ack" => fetched })
+      fixture.json("PATCH", "/streams",
+                   { "stream_id" => stream_id,
+                     "delivery" => { "method" => DeliveryMethod::PUSH.uri, "endpoint_url" => PUSH_URL } })
+    end
+
+    assert_equal %w[fetched pushed], outcomes.uniq.sort, "both orders were tried"
+  end
+
+  def test_set_that_is_being_pushed_when_its_stream_becomes_polled_is_not_delivered_a_second_time
+    stream_id = fixture.push_stream
+    polled = []
+    change = lambda do
+      fixture.json("PATCH", "/streams",
+                   { "stream_id" => stream_id, "delivery" => { "method" => DeliveryMethod::POLL.uri } })
+      polled << fixture.poll(stream_id)["sets"]
+    end
+    fixture.pusher.define_singleton_method(:push) do |*arguments|
+      change.call
+      super(*arguments)
+    end
+    jti = published
+    transmitter.drain
+
+    # the push is finished first: the SET is not offered to the poll while it is under way
+    assert_equal [{}], polled
+    assert_same EntryStatus::DELIVERED, transmitter.outbox.find(ISSUER, stream_id, jti).status
+    # nor afterwards: the receiver took it
+    assert_empty fixture.poll(stream_id)["sets"]
+    assert_equal 1, fixture.pusher.pushed.length
   end
 end
