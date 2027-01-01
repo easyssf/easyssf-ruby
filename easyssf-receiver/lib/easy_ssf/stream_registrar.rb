@@ -1,5 +1,7 @@
 # frozen_string_literal: true
 
+require "openssl"
+
 module EasySsf
   # The longest delay between two attempts to register the stream, in seconds.
   MAX_STREAM_RETRY_DELAY = 30
@@ -391,7 +393,13 @@ module EasySsf
     # reach the transmitter and every push would be answered with 401.
     def has_desired_authorization_header?(stream, desired)
       want = Internal.delivery_authorization_header(desired)
-      want.nil? || want == Internal.delivery_authorization_header(stream)
+      return true if want.nil?
+
+      # a secret: compared without saying how much of it is the same by the time it takes, and
+      # on digests, as the lengths may differ
+      sent = Internal.delivery_authorization_header(stream)
+      sent.is_a?(String) &&
+        OpenSSL.secure_compare(OpenSSL::Digest::SHA256.digest(want), OpenSSL::Digest::SHA256.digest(sent))
     end
 
     # The members of a stream to update so that it matches the desired configuration (a Hash):

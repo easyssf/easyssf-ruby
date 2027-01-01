@@ -856,6 +856,13 @@ class StreamTest < Minitest::Test
 
     assert EasySsf.has_desired_authorization_header?(stream.call("Bearer a"), stream.call("Bearer a"))
     refute EasySsf.has_desired_authorization_header?(stream.call("Bearer a"), stream.call("Bearer b"))
+    # another one, of the same length or not. Python has a header with a surrogate without its
+    # pair as well, which a String out of the json gem cannot hold
+    ["Bearer ab", "Bearer", "Bearer \u00e9"].each do |other|
+      refute EasySsf.has_desired_authorization_header?(stream.call("Bearer a"), stream.call(other)), other
+      refute EasySsf.has_desired_authorization_header?(stream.call(other), stream.call("Bearer a")), other
+    end
+
     refute EasySsf.has_desired_authorization_header?(stream.call(nil), stream.call("Bearer b")),
            "kept to itself, or not set"
     assert EasySsf.has_desired_authorization_header?(stream.call("Bearer a"), stream.call(nil)), "no header to expect"

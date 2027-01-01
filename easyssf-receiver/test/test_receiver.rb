@@ -402,7 +402,8 @@ class ReceiverTest < Minitest::Test
     config = push_config(transmitter)
     config.event_aliases = { "AcmeLogin" => "https://events.acme.example/login-limits" }
     config.set_validation.event_max_age = {
-      "CaepSesionRevoked" => 300, "acmelogin" => 300, "https://events.acme.example/" => 3600, "risc" => 0,
+      "CaepSesionRevoked" => 300, "acmelogin" => 300, "https://events.acme.example/" => 3600,
+      "urn:acme:events:" => 3600, "risc" => 0,
       # ends like a namespace and is the start of no URI
       "foo/" => 300
     }
