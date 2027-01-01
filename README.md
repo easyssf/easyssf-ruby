@@ -41,7 +41,7 @@ A receiver that registers its stream or polls is started as well: `receiver.star
 application starts, `receiver.close` when it stops, or `EasySsf::Rack.start(receiver)` for both.
 See [Rack](#rack), [Rails](#rails) and [Sinatra](#sinatra).
 
-Version 0.9.0.dev, at feature parity with the core and the receiver of what
+Version 0.10.0.dev, at feature parity with the core and the receiver of what
 [easyssf for Java](https://github.com/easyssf/easyssf) ships next as 0.10.0:
 the version follows the other easyssf libraries, and below 1.0 a release may break the API when
 the [CHANGELOG](CHANGELOG.md) says so. Ruby 3.3 or later, Apache-2.0. What the

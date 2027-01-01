@@ -10,7 +10,7 @@ Ruby building blocks for the OpenID Shared Signals Framework (SSF 1.0) with CAEP
 Events (RFC 9967): a framework independent, thread based **receiver** library, a Rack integration,
 and an in-process test transmitter. The code sits in the authentication path of its users, so
 correctness of verification beats convenience everywhere. Receiver only, no transmitter.
-Apache-2.0. Status: pre-1.0, the version follows the other ports (`VERSION`, `0.9.0.dev`), at
+Apache-2.0. Status: pre-1.0, the version follows the other ports (`VERSION`, `0.10.0.dev`), at
 parity with the core and the receiver of what easyssf for Java ships next as 0.10.0 (the
 `Unreleased` section of its changelog; the Java checkout is on a branch with its transmitter
 proof of concept, `poc/transmitter_v2`).
