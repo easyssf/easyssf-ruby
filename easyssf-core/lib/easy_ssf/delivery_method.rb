@@ -6,6 +6,11 @@ module EasySsf
 
   # Identifies poll delivery in a stream configuration.
   POLL_URI = "urn:ietf:rfc:8936"
+  # The name of push delivery in the drafts before SSF 1.0 (the SSE framework), which took it
+  # from RISC.
+  LEGACY_PUSH_URI = "https://schemas.openid.net/secevent/risc/delivery-method/push"
+  # The name of poll delivery in the drafts before SSF 1.0.
+  LEGACY_POLL_URI = "https://schemas.openid.net/secevent/risc/delivery-method/poll"
 
   # How SETs get from the transmitter to the receiver. +to_s+ is the lowercase name, for
   # configuration, logs and metric tags: +push+ or +poll+.
@@ -20,6 +25,12 @@ module EasySsf
       equal?(PUSH) ? PUSH_URI : POLL_URI
     end
 
+    # The name of the delivery method in the drafts before SSF 1.0 (the SSE framework,
+    # Profile::SSE_CAEP), which took it from RISC.
+    def legacy_uri
+      equal?(PUSH) ? LEGACY_PUSH_URI : LEGACY_POLL_URI
+    end
+
     # Whether this is push delivery.
     def push?
       equal?(PUSH)
@@ -31,11 +42,12 @@ module EasySsf
     end
 
     class << self
-      # The delivery method with the given identifier, +nil+ for any other value.
+      # The delivery method with the given identifier, of SSF 1.0 or of the drafts before it;
+      # +nil+ for any other value.
       def from_uri(uri)
         case uri
-        when PUSH_URI then PUSH
-        when POLL_URI then POLL
+        when PUSH_URI, LEGACY_PUSH_URI then PUSH
+        when POLL_URI, LEGACY_POLL_URI then POLL
         end
       end
 

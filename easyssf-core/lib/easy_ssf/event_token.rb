@@ -58,6 +58,23 @@ module EasySsf
       )
     end
 
+    # Reads a SET from its claims, for code that made them or verified them: +iat+ from the
+    # NumericDate, +aud+ from a String or an Array. It verifies nothing.
+    #
+    # Raises ArgumentError if the claims have no +iss+, +jti+, +iat+ or event (RFC 8417, section
+    # 2.2), with the claim that is missing.
+    def self.parse(claims)
+      %w[iss jti].each do |name|
+        raise ArgumentError, "the SET has no #{name}" if Claims.string_member(claims, name).nil?
+      end
+      raise ArgumentError, "the SET has no iat" if !claims.is_a?(Hash) || Claims.as_int(claims["iat"]).nil?
+
+      events = Claims.object_member(claims, "events")
+      raise ArgumentError, "the SET has no events" if events.nil? || events.empty?
+
+      from_claims(claims)
+    end
+
     def initialize(jti:, iss:, iat:, events:, claims:, aud: [], subject_id: nil, txn: nil)
       @jti = Internal.frozen_copy(jti)
       @issuer = Internal.frozen_copy(iss)

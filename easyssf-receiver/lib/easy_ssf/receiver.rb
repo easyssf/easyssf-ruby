@@ -17,7 +17,6 @@
 require "logger"
 require "easy_ssf"
 
-require_relative "error_code"
 require_relative "error"
 require_relative "rejected_error"
 require_relative "transmitter_unavailable_error"

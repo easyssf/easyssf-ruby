@@ -10,6 +10,8 @@ module EasySsf
     # A SET may carry several SCIM Events; RFC 9967 then has them arise from the same change of
     # the same resource, so they share the #subject.
     class Event
+      include EasySsf::Event
+
       # The event type URI.
       attr_reader :event_type
       # What the event reports.

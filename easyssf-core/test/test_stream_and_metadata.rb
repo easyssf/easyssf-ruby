@@ -8,6 +8,7 @@ class StreamAndMetadataTest < Minitest::Test
   DeliveryMethod = EasySsf::DeliveryMethod
   EventTypes = EasySsf::EventTypes
   StreamConfiguration = EasySsf::StreamConfiguration
+  StreamRequest = EasySsf::StreamRequest
   TransmitterMetadata = EasySsf::TransmitterMetadata
 
   def test_delivery_methods_have_uris_and_names
@@ -21,27 +22,71 @@ class StreamAndMetadataTest < Minitest::Test
   end
 
   def test_push_stream_carries_endpoint_header_and_resolved_events
-    stream = StreamConfiguration.push(
+    stream = StreamRequest.push(
       "https://app.example/ssf/push",
       authorization_header: "Bearer s3cret", events_requested: ["CaepSessionRevoked"], description: "the app"
     )
 
-    assert_equal EasySsf::PUSH_URI, stream.delivery_method_uri
-    assert_equal "https://app.example/ssf/push", stream.delivery_endpoint_url
+    assert_predicate stream.delivery, :push?
+    assert_equal EasySsf::PUSH_URI, stream.delivery.method
+    assert_equal "https://app.example/ssf/push", stream.delivery.endpoint_url
     assert_equal "Bearer s3cret", stream.claims["delivery"]["authorization_header"]
     assert_equal [EventTypes::CAEP_SESSION_REVOKED], stream.events_requested
     assert_equal "the app", stream.description
-    assert_nil stream.stream_id
-    assert_empty stream.audience
+    refute_includes stream.inspect, "s3cret"
   end
 
   def test_poll_stream_has_no_endpoint_and_no_header
-    stream = StreamConfiguration.poll(events_requested: [EventTypes::RISC_ACCOUNT_DISABLED])
+    stream = StreamRequest.poll(events_requested: [EventTypes::RISC_ACCOUNT_DISABLED])
 
-    assert_equal EasySsf::POLL_URI, stream.delivery_method_uri
-    assert_nil stream.delivery_endpoint_url
+    assert_predicate stream.delivery, :poll?
+    assert_equal EasySsf::POLL_URI, stream.delivery.method
+    assert_nil stream.delivery.endpoint_url
     refute stream.claims["delivery"].key?("authorization_header")
     refute stream.claims.key?("description")
+  end
+
+  def test_transmitter_metadata_is_written_in_the_order_of_the_specification
+    metadata = TransmitterMetadata.of(
+      "https://transmitter.example/t1",
+      jwks_uri: "https://transmitter.example/t1/jwks",
+      delivery_methods_supported: [DeliveryMethod::PUSH, :poll],
+      configuration_endpoint: "https://transmitter.example/t1/streams",
+      status_endpoint: "https://transmitter.example/t1/status",
+      add_subject_endpoint: "https://transmitter.example/t1/subjects/add",
+      authorization_schemes: ["urn:ietf:rfc:6749"], default_subjects: "NONE",
+      claims: { "https://vendor.example/region" => "eu", "left_out" => nil }
+    )
+
+    assert_equal %w[spec_version issuer jwks_uri delivery_methods_supported configuration_endpoint status_endpoint
+                    add_subject_endpoint authorization_schemes default_subjects https://vendor.example/region],
+                 metadata.claims.keys
+    assert_equal "https://transmitter.example/t1", metadata.issuer
+    refute_nil metadata.jwks_uri
+    assert_same EasySsf::SpecVersion::SSF_1_0, metadata.version
+    assert_equal [EasySsf::PUSH_URI, EasySsf::POLL_URI], metadata.delivery_methods_supported
+    assert_equal [{ "spec_urn" => "urn:ietf:rfc:6749" }], metadata.authorization_schemes
+    assert_nil metadata.remove_subject_endpoint
+    assert_nil metadata.verification_endpoint
+    # what was written is read back
+    assert_equal metadata.claims, TransmitterMetadata.parse(metadata.claims).claims
+    assert_includes assert_raises(ArgumentError) { TransmitterMetadata.of(" ") }.message, "issuer"
+    refute TransmitterMetadata.of("https://t.example", spec_version: nil).claims.key?("spec_version")
+    assert_raises(ArgumentError) { TransmitterMetadata.of("https://t.example", no_such_endpoint: "x") }
+  end
+
+  def test_transmitter_metadata_without_an_issuer_is_refused_or_left_out
+    refused = assert_raises(ArgumentError) do
+      TransmitterMetadata.parse({ "jwks_uri" => "https://transmitter.example/jwks" })
+    end
+
+    assert_includes refused.message, "issuer must be a string"
+    assert_raises(ArgumentError) { TransmitterMetadata.parse({ "issuer" => ["https://transmitter.example"] }) }
+    assert_nil TransmitterMetadata.from_claims({ "issuer" => 1 })
+    assert_nil TransmitterMetadata.from_claims(nil)
+    read = TransmitterMetadata.from_claims({ "issuer" => "https://transmitter.example", "jwks_uri" => 7 })
+
+    assert_nil read.jwks_uri
   end
 
   def test_stream_configuration_reads_what_the_transmitter_returns

@@ -54,9 +54,9 @@ module EasySsf
       def localized(name, language, text)
         # The reasons are kept as the Hash of a decoded payload, so that Caep.localized reads them
         # back whether the payload was built or received.
+        # A copy: a claim before may have given the Hash of the caller, which stays as it is.
         reasons = @claims[name]
-        reasons = @claims[name] = {} unless reasons.is_a?(Hash)
-        reasons[language.to_s] = text
+        @claims[name] = (reasons.is_a?(Hash) ? reasons : {}).merge(language.to_s => text)
         self
       end
     end

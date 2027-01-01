@@ -10,6 +10,8 @@ module EasySsf
     # The subject of the event is the +sub_id+ of the SET, the subject of the event context in a
     # handler: CAEP does not prescribe a subject format.
     class Event
+      include EasySsf::Event
+
       # The event type URI.
       attr_reader :event_type
       # The kind of event.
